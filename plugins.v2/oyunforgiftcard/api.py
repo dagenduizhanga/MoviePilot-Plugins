@@ -414,6 +414,16 @@ class HttpTransport:
                 self.session.cookies.set(name, value)
 
     def request(self, method: str, path: str, data: Optional[Dict[str, Any]] = None) -> Reply:
+        try:
+            return self._request(method, path, data)
+        except TransportError:
+            # 读页面碰到连接被重置之类的网络抖动：再试一次（只重试 GET，提交类请求不能重发）
+            if method != "GET":
+                raise
+            time.sleep(0.5)
+            return self._request(method, path, data)
+
+    def _request(self, method: str, path: str, data: Optional[Dict[str, Any]] = None) -> Reply:
         url = path if path.startswith("http") else urljoin(self.base_url + "/", path.lstrip("/"))
         headers = {}
         if method == "POST":
@@ -620,10 +630,18 @@ class OyunforApi:
             return []
         return [item for item in body or [] if isinstance(item, dict)]
 
-    def remove(self, key: str, product_type: str = "") -> bool:
+    def remove(self, key: str, product_type: str = "") -> Tuple[bool, str]:
+        """移出购物车的一行：返回 (是否成功, 网站的回复)"""
         ptype = product_type or (key.split("-")[1] if "-" in key else "1")
-        body = self._json("basket/removeBasketProduct", {"productID": key, "productType": ptype})
-        return isinstance(body, dict) and str(body.get("status")) == "1"
+        data = {"productID": key, "productType": ptype}
+        if self.csrf:
+            data["csrf"] = self.csrf
+        body = self._json("basket/removeBasketProduct", data)
+        if not isinstance(body, dict):
+            return False, "网站返回了看不懂的内容"
+        if body.get("tokenref"):
+            return False, "令牌过期"
+        return str(body.get("status")) == "1", str(body.get("msg") or "").strip()
 
     def set_quantity(self, key: str, product_type: str, quantity: int) -> Dict[str, Any]:
         if not self.csrf:
@@ -640,12 +658,30 @@ class OyunforApi:
             raise SiteError(str(body["error_msg"]), _kind_of(str(body["error_msg"])))
         return body
 
-    def clear(self, cart: Optional[Cart] = None) -> int:
+    def clear(self, cart: Optional[Cart] = None, keep: str = "") -> int:
+        """
+        清空购物车（keep：留下这个商品编号），删完重新读购物车核对；两轮都删不掉就报错（带上网站的回复），
+        不会假装已经清空。返回删掉的行数。
+        """
         cart = cart or self.cart()
         removed = 0
-        for item in cart.items:
-            if self.remove(item.key, item.product_type):
-                removed += 1
+        replies: List[str] = []
+        for _ in range(2):
+            left = [item for item in cart.items if item.product_id != str(keep)]
+            if not left:
+                return removed
+            for item in left:
+                ok, message = self.remove(item.key, item.product_type)
+                if ok:
+                    removed += 1
+                elif message and message not in replies:
+                    replies.append(message)
+            cart = self.cart()
+        left = [item for item in cart.items if item.product_id != str(keep)]
+        if left:
+            names = "、".join(item.name or item.key for item in left)
+            raise SiteError(f"购物车里的 {names} 删不掉" + (f"（网站回复：{'；'.join(replies)}）" if replies else ""),
+                            "clear")
         return removed
 
     # ------------------------------------------------------------ 下单

@@ -209,7 +209,7 @@ class OyunforGiftCard(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/dagenduizhanga/MoviePilot-Plugins/main/icons/oyunforgiftcard.png"
     # 插件版本
-    plugin_version = "2.0.0"
+    plugin_version = "2.0.1"
     # 插件作者
     plugin_author = "dagenduizhanga"
     # 作者主页
@@ -482,7 +482,8 @@ class OyunforGiftCard(_PluginBase):
                 continue
             if token and secrets.compare_digest(token, known):
                 if consume:
-                    tokens.pop(known, None)
+                    # dict.pop 是原子的：两个请求同时作废同一个令牌，只有一个拿得到
+                    return tokens.pop(known, None) is not None
                 return True
         return False
 
@@ -1463,7 +1464,9 @@ class OyunforGiftCard(_PluginBase):
         if errors:
             # 有错误：什么都不保存，令牌保留，让用户改了再提交
             return self._html(render_form(token, self._saved_hints(), errors, request.url.scheme != "https"), 400)
-        self._check_secure_token(token, consume=True)
+        # 令牌在保存前作废（同一个链接同时提交两次时只有一次能成功）
+        if not self._check_secure_token(token, consume=True):
+            return self._html(render_error("链接已失效或不正确（10 分钟内有效，只能提交一次）"), 403)
         if not updates:
             return self._html(render_result(self._saved_hints(), [("warn", "没有填写任何内容，保持不变")]))
         try:

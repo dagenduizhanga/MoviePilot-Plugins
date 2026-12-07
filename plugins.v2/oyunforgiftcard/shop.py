@@ -10,6 +10,7 @@ Oyunfor 浏览器操作（Playwright 同步接口）
 import json
 import random
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -723,6 +724,8 @@ class StepRecorder:
         self.last_screenshot: Optional[Path] = None
         # 平常步骤截图连续失败的次数
         self.snap_fails = 0
+        # 购物车可能在后台线程里准备（同时前台启动浏览器）：记录步骤要加锁
+        self._lock = threading.RLock()
         if directory:
             directory.mkdir(parents=True, exist_ok=True)
 
@@ -737,14 +740,15 @@ class StepRecorder:
         return path
 
     def note(self, text: str):
-        self.steps.append(text)
-        self.log(text)
-        self.lines.append(f"{time.strftime('%H:%M:%S')} {text}")
-        if self.directory:
-            try:
-                self.write("steps.log", ("\n".join(self.lines) + "\n").encode("utf-8"))
-            except Exception:  # noqa
-                pass
+        with self._lock:
+            self.steps.append(text)
+            self.log(text)
+            self.lines.append(f"{time.strftime('%H:%M:%S')} {text}")
+            if self.directory:
+                try:
+                    self.write("steps.log", ("\n".join(self.lines) + "\n").encode("utf-8"))
+                except Exception:  # noqa
+                    pass
 
     def snap(self, page: Any, name: str, html: bool = True, mask: Optional[List[Any]] = None,
              full_page: bool = True) -> Optional[Path]:
@@ -895,7 +899,8 @@ class OyunforShop:
             self.page = pages[-1]
             self.note(f"切换到新打开的页面：{self.page.url[:100]}")
 
-    def goto(self, path: str, what: str = "") -> None:
+    def goto(self, path: str, what: str = "", wait_load: bool = True) -> None:
+        """:param wait_load: 是否再等页面图片等全部加载完（后面会自己轮询元素的地方不用等）"""
         target = self.url(path)
         for attempt in range(len(CF_ERROR_RETRY_WAITS) + 1):
             try:
@@ -908,7 +913,8 @@ class OyunforShop:
                 raise FlowError("blocked", reason)
             try:
                 # 「load」要等所有图片加载完；页面结构在 DOMContentLoaded 时就有了，最多等 PAGE_LOAD_MAX 秒
-                self.page.wait_for_load_state("load", timeout=int(PAGE_LOAD_MAX * 1000))
+                if wait_load:
+                    self.page.wait_for_load_state("load", timeout=int(PAGE_LOAD_MAX * 1000))
             except Exception:  # noqa
                 pass
             code = self.cf_error_code()
@@ -995,16 +1001,16 @@ class OyunforShop:
             return False
         return self.click(found, frame=frame, what=f"{what}（{found.get('text')}）")
 
-    def settle(self, timeout: float = 8.0):
+    def settle(self, timeout: float = 8.0, idle_max: float = SETTLE_IDLE_MAX):
         """等待点击后的跳转/请求结束"""
         try:
             self.page.wait_for_load_state("domcontentloaded", timeout=int(timeout * 1000))
         except Exception:  # noqa
             pass
-        # 「网络空闲」最多等 SETTLE_IDLE_MAX 秒：统计、在线客服之类的请求会让它一直等到超时，
+        # 「网络空闲」最多等 idle_max 秒：统计、在线客服之类的请求会让它一直等到超时，
         # 后面的步骤本来就会轮询页面元素，不需要死等
         try:
-            self.page.wait_for_load_state("networkidle", timeout=int(min(timeout, SETTLE_IDLE_MAX) * 1000))
+            self.page.wait_for_load_state("networkidle", timeout=int(min(timeout, idle_max) * 1000))
         except Exception:  # noqa
             pass
         self.adopt_new_page()
@@ -1219,7 +1225,6 @@ class OyunforShop:
             if provider:
                 self.click(provider, what="付款渠道")
                 state["picked"] = True
-                self.settle(5)
             return self._visible_marked(OYUNFOR_SEND_BUTTON)
 
         return self.wait_until(check, TOPUP_BUTTON_WAIT)
@@ -1236,12 +1241,19 @@ class OyunforShop:
             return "topup"
         return None
 
-    def open_topup(self) -> float:
+    def open_topup(self, amount: Optional[float] = None) -> float:
         """
-        从购物车点网站自己的「Ödeme Yap」进补差额付款页（/profil/odemeyap/<TL>/<kuruş>，差额由网站算），
-        返回要付的金额。这一步不下单、不付款。
+        进补差额付款页（/profil/odemeyap/<TL>/<kuruş>），返回要付的金额。这一步不下单、不付款。
+        :param amount: 已经算好的差额（和网站「Ödeme Yap」按钮的脚本一样：应付 - 余额），直接打开；
+                       没有就到购物车点网站自己的按钮（差额由网站算）
         """
         match = TOPUP_PATH_RE.search(self.page.url or "")
+        if not match and amount is not None and amount > 0:
+            lira, kurus = f"{amount:.2f}".split(".")
+            self.goto(f"/profil/odemeyap/{int(lira)}/{kurus}", "补差额付款页", wait_load=False)
+            match = TOPUP_PATH_RE.search(self.page.url or "")
+            if not match:
+                self.note(f"直接打开补差额页被跳到了 {(self.page.url or '')[:80]}，改为到购物车点「Ödeme Yap」")
         if not match:
             if not CART_PATH_RE.search(urlparse(self.page.url or "").path):
                 self.goto(self.overrides.get("cart_url") or OYUNFOR_CART_PATH, "购物车")
@@ -1280,8 +1292,7 @@ class OyunforShop:
             raise FlowError("failed", f"补差额付款页没有找到「{what}」选项。" + self.page_summary())
         text = found.get("text") or ""
         self.click(found, what=f"{what}（{text}）")
-        self.pause(0.5, 1.0)
-        self.settle(5)
+        # 不干等「网络空闲」：直接轮询付款渠道和「Ödeme Yap」按钮
         button = self._topup_send_button()
         if not button:
             self.snap("payment-options")

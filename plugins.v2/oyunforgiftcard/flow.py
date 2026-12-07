@@ -12,6 +12,7 @@
 """
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from .api import (Cart, ChallengeError, HttpTransport, OyunforApi, OrderReply, PageTransport, SiteDownError, SiteError,
@@ -85,6 +86,8 @@ class Session:
         self.user_agent = ""
         # 上次保存的登录状态（只保存 Cookie 时用来合并 localStorage 等）
         self.previous_state: Optional[Dict[str, Any]] = None
+        # 后台线程里做购物车时不能启动 / 使用浏览器（Playwright 只能在启动它的线程里用）
+        self.allow_browser_fallback = True
 
     # ------------------------------------------------------------ 基础
     def note(self, text: str):
@@ -107,15 +110,31 @@ class Session:
                 pass
         return self.shop
 
+    def sync_cookies(self):
+        """把直连拿到的最新 Cookie 写进浏览器（同一个会话 / 购物车）"""
+        if self.context is None or self.http is None:
+            return
+        items = [{"name": c["name"], "value": c["value"], "domain": c.get("domain") or "", "path": c.get("path") or "/",
+                  "secure": bool(c.get("secure"))}
+                 for c in self.http.export_cookies() if c.get("name") and c.get("value") is not None and c.get("domain")]
+        if not items:
+            return
+        try:
+            self.context.add_cookies(items)
+        except Exception:  # noqa
+            pass
+
     def use_browser(self, reason: str = "") -> OyunforApi:
-        """之后的接口请求都在浏览器里发（先打开购物车页，顺便过 Cloudflare 质询）"""
+        """之后的接口请求都在浏览器里发（浏览器还没打开过页面时先打开购物车页，顺便过 Cloudflare 质询）"""
         if self.in_browser and self.api is not None:
             return self.api
         if reason:
             self.note(reason)
         shop = self.browser()
-        if not shop.on_site(shop.page.url or ""):
-            shop.goto(self.overrides.get("cart_url") or OYUNFOR_CART_PATH, "购物车")
+        url = shop.page.url or ""
+        if not shop.on_site(url) and (not url or url.startswith("about:")):
+            shop.goto(self.overrides.get("cart_url") or OYUNFOR_CART_PATH, "购物车", wait_load=False)
+        # 当前页面在支付网关上时不动它：PageTransport 会另开一个 Oyunfor 标签页发请求
         csrf = self.api.csrf if self.api else ""
         self.api = OyunforApi(self.page_transport(shop), log=self.note, overrides=self.overrides,
                               retry_scale=self.retry_scale)
@@ -132,6 +151,8 @@ class Session:
         except ChallengeError as err:
             if self.in_browser:
                 raise FlowError("blocked", f"{err.message}，请更换网络或代理")
+            if not self.allow_browser_fallback:
+                raise
             self.use_browser(f"{err.message}，改用浏览器")
             return action(self.api)
 
@@ -303,16 +324,30 @@ class _Run:
             raise FlowError("limit", f"商品价格 {product.price:.2f} TL × {self.quantity} 超过单笔上限 {request.max_total:.2f} TL")
 
     # ------------------------------------------------------------ 购物车
+    def clear_cart_now(self, cart: Cart, keep: str = "") -> int:
+        """清空购物车并核对；删不掉就停下（不带着别的商品下单）"""
+        try:
+            return self.session.call(lambda api: api.clear(cart, keep=keep))
+        except ChallengeError:
+            raise
+        except SiteError as err:
+            if err.kind == "clear":
+                raise FlowError("failed", f"清空购物车失败：{err.message}。请先到网站上手动清空购物车")
+            raise
+
     def fill_cart(self, cart: Cart, clear: bool) -> Cart:
         item = self.item
         session = self.session
         if clear and cart.items:
-            removed = session.call(lambda api: api.clear(cart))
-            self.note(f"清空购物车：移除了 {removed} 件（{cart.describe()}）")
+            before = cart.describe()
+            removed = self.clear_cart_now(cart)
+            self.note(f"清空购物车：移除了 {removed} 行（{before}）")
         self.note(f"加入购物车：{item.get('title')}（编号 {item['id']}）× {self.quantity}")
         try:
             session.call(lambda api: api.add(item["id"], item.get("type") or "1", self.quantity,
                                              item.get("tutar") or "0"))
+        except ChallengeError:
+            raise
         except SiteError as err:
             if err.kind == "out_of_stock":
                 raise FlowError("out_of_stock", f"商品缺货（网站提示：{err.message}）")
@@ -328,17 +363,25 @@ class _Run:
                 raise FlowError("login_required", "加入购物车时网站要求登录，请重新复制 Cookie")
             raise FlowError("failed", f"加入购物车失败：{explain(err.message)}")
         cart = session.call(lambda api: api.cart())
+        others = [other for other in cart.items if other.product_id != str(item["id"])]
+        if others and clear:
+            # 购物车里又出现了别的商品（比如预热之后在网站上加的）：只删别的，留下要买的
+            self.note("购物车里还有其他商品：" + "、".join(o.name or o.key for o in others) + "，移出")
+            self.clear_cart_now(cart, keep=str(item["id"]))
+            cart = session.call(lambda api: api.cart())
         line = cart.find(item["id"])
         if line and line.qty != self.quantity:
             self.note(f"购物车里的数量是 {line.qty}，改成 {self.quantity}")
             try:
                 session.call(lambda api: api.set_quantity(line.key, line.product_type, self.quantity))
+            except ChallengeError:
+                raise
             except SiteError as err:
                 raise FlowError("limit" if err.kind == "limit" else "failed", f"修改数量失败：{explain(err.message)}")
             cart = session.call(lambda api: api.cart())
         if not cart.find(item["id"]) and item.get("source") == "saved":
             self.note("购物车里没有找到保存的商品编号对应的商品，重新读取商品页")
-            session.call(lambda api: api.clear(cart))
+            self.clear_cart_now(cart)
             self.request.quick_item = None
             self.item = self.resolve_item()
             return self.fill_cart(session.call(lambda api: api.cart()), False)
@@ -434,16 +477,19 @@ class _Run:
             reply = session.call(lambda api: api.place_order())
         return reply
 
-    def order_with_balance(self, cart: Cart):
+    def order_with_balance(self, cart: Cart, baseline: Optional[set] = None):
         result = self.result
-        baseline = self.code_baseline()
+        if baseline is None:
+            baseline = self.code_baseline()
         self.note(f"用余额下单：{cart.describe()}")
         self.paid = True
+        network_error = ""
         try:
             reply = self.place_order(cart)
         except (TransportError, SiteError) as err:
             self.note(f"下单请求没有明确的回应（{err.message}），去购物车核对")
             reply = OrderReply(status=None, message=err.message)
+            network_error = err.message
         if reply.status == 0:
             self.paid = False
             raise FlowError("insufficient" if re.search(r"yetersiz", fold(reply.message)) else "failed",
@@ -453,15 +499,27 @@ class _Run:
             self.paid = False
             raise FlowError("login_required", f"网站要求登录（{reply.message or '没有说明'}），请重新复制 Cookie")
         if reply.status != 1:
-            # 结果不明确：看购物车里商品还在不在
-            time.sleep(2)
-            try:
-                after = self.session.call(lambda api: api.cart())
-            except Exception:  # noqa
-                after = None
-            if after is not None and after.find(self.item["id"]):
+            # 结果不明确：看购物车里商品还在不在（网站可能还在处理，多看几次）
+            still_there = None
+            for delay in (2, 3, 5):
+                time.sleep(delay)
+                try:
+                    after = self.session.call(lambda api: api.cart())
+                except Exception:  # noqa
+                    continue
+                still_there = bool(after.find(self.item["id"]))
+                if not still_there:
+                    break
+            if still_there and not network_error:
+                # 网站明确回了话（不是成功）、商品也还在购物车里：没有下单
                 self.paid = False
-                raise FlowError("failed", f"网站没有下单（{reply.message or '没有说明'}），购物车里商品还在")
+                raise FlowError("failed", f"网站没有下单（{explain(reply.message or '没有说明')}），购物车里商品还在")
+            if still_there is not False:
+                # 没收到回应：哪怕商品还在购物车里也不能断定没下单，不能让你重买
+                result.status = "unknown"
+                result.message = (f"下单请求没有收到回应（{network_error or reply.message}），购物车里商品还在，多半没有下单。"
+                                  "请先到 Oyunfor「已购商品」页确认，确定没有再买")
+                return
             self.note("下单回应不明确，但购物车已经空了：按已下单处理，去找兑换码")
         else:
             self.note(f"网站确认下单成功：{reply.message or 'OK'}")
@@ -476,7 +534,7 @@ class _Run:
             result.status, result.message = "unknown", "下单结果不明确，没有找到新的兑换码，请到 Oyunfor 订单页核对，不要重复购买"
 
     # ------------------------------------------------------------ 银行卡 / 币安补差额
-    def pay_topup(self, cart: Cart):
+    def pay_topup(self, cart: Cart, baseline: Optional[set] = None):
         request = self.request
         result = self.result
         session = self.session
@@ -486,9 +544,12 @@ class _Run:
             self.note(f"余额 {cart.balance:.2f} TL 不够付 {cart.due:.2f} TL：用{what}补差额 {expected:.2f} TL")
         else:
             self.note(f"余额不够：用{what}补差额")
+        if baseline is None and not request.dry_run:
+            baseline = self.code_baseline()
         shop = session.browser()
-        session.use_browser()
-        amount = shop.open_topup()
+        session.sync_cookies()
+        # 差额算得出来就直接打开补差额页（和网站「Ödeme Yap」按钮的脚本跳的是同一个地址），算不出来才去购物车点按钮
+        amount = shop.open_topup(expected if expected and expected > 0 else None)
         result.charge = amount
         self.note(f"进入补差额付款页：要付 {amount:.2f} TL")
         if expected is not None and abs(amount - expected) > TOTAL_TOLERANCE:
@@ -498,7 +559,6 @@ class _Run:
         option, option_button = shop.select_payment(request.pay_mode)
         self.note(f"付款方式：{option}")
         shop.tick_agreements()
-        baseline = None if request.dry_run else self.code_baseline()
         pay_frame, pay_button = None, None
         if request.pay_mode == "card":
             last4 = request.card.saved_last4
@@ -507,9 +567,9 @@ class _Run:
                 if not button:
                     shop.snap("no-pay-button")
                     raise FlowError("failed", "补差额页没有找到进入支付的按钮")
-                shop.snap("before-gateway")
                 shop.click(button, frame=frame, what=f"进入支付页（{button.get('text')}）")
-                shop.settle(15)
+                # PayTR 在新标签页打开（wait_gateway 会切过去并轮询），不在这里干等「网络空闲」
+                shop.settle(5, idle_max=0.5)
                 # PayTR 在新标签页打开，自己还要几秒才画出已保存的卡；有时先要验证手机号。这一步还没付款
                 if not shop.wait_gateway(self.interaction,
                                          lambda: shop.card_form_visible() or bool(shop.saved_card_option(last4)[1]),
@@ -646,11 +706,8 @@ class _Run:
                               face_value=self.item.get("face") or request.amount, in_stock=True)
             result.product = product
             self.check_limits(product)
-            cleared = bool(prepared and prepared.get("cleared"))
-            cart = self.fill_cart(cart, self.clear_cart and not cleared)
-            if self.item.get("title") and self.item["title"] != product.title:
-                product.title = str(self.item["title"])
-            self.verify_cart(cart, product)
+            # 开着「下单前清空购物车」就每次都核对（预热时清过也一样：之后可能又被加了东西，或者上次没删掉）
+            cart, baseline = self.prepare_cart(cart, product, self.clear_cart)
             result.total = cart.total
             self.note(f"购物车已就绪：{cart.describe()}（{time.time() - started:.1f} 秒）")
             mode = cart.mode
@@ -664,14 +721,14 @@ class _Run:
                     via = "（余额够付，会直接用余额下单）" if request.pay_mode != "balance" else ""
                     raise FlowError("dry_run", f"演练模式：已到达付款前一步（{cart.describe()}），正式购买会点"
                                                f"「Alışverişi Tamamla」用余额下单{via}；未付款")
-                self.order_with_balance(cart)
+                self.order_with_balance(cart, baseline)
             else:
                 if request.pay_mode == "balance":
                     due = f"{cart.due:.2f} TL" if cart.due is not None else "这一单"
                     have = f"余额 {cart.balance:.2f} TL" if cart.balance is not None else "余额"
                     raise FlowError("insufficient", f"{have}不够付 {due}。请先充值余额，或把付款方式改成银行卡 / 币安支付")
                 result.paid_by = request.pay_mode
-                self.pay_topup(cart)
+                self.pay_topup(cart, baseline)
         except FlowError as err:
             result.status = err.status
             result.message = err.message
@@ -693,6 +750,56 @@ class _Run:
         result.steps = list(session.recorder.steps)
         self.note(f"用时 {time.time() - started:.1f} 秒")
         return result
+
+    def prepare_cart(self, cart: Cart, product: Product, clear: bool) -> Tuple[Cart, Optional[set]]:
+        """
+        准备好购物车并核对，顺便读下单前「已购商品」页的基线。
+        要用银行卡 / 币安、余额又多半不够时：后台线程直连做这些，前台同时启动浏览器（两件事一起做，省下几秒）。
+        """
+        request = self.request
+        session = self.session
+
+        def work() -> Tuple[Cart, Optional[set]]:
+            ready = self.fill_cart(cart, clear)
+            if self.item.get("title") and self.item["title"] != product.title:
+                product.title = str(self.item["title"])
+            self.verify_cart(ready, product)
+            base = None
+            if not request.dry_run and (ready.mode == "order" or request.pay_mode != "balance"):
+                base = self.code_baseline()
+            return ready, base
+
+        price = product.price
+        likely_topup = (cart.balance is None or price is None
+                        or cart.balance + 0.01 < price * self.quantity)
+        parallel = (request.pay_mode in ("card", "binance") and likely_topup and session.browser_factory is not None
+                    and session.http is not None and not session.in_browser and not session.browser_open)
+        if not parallel:
+            return work()
+        what = "银行卡" if request.pay_mode == "card" else "币安"
+        self.note(f"余额多半不够、要用{what}补差额：一边准备购物车，一边启动浏览器")
+        session.allow_browser_fallback = False
+        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="oyunfor-cart")
+        try:
+            future = pool.submit(work)
+            try:
+                session.browser()
+            except Exception as err:  # noqa
+                # 不一定用得上浏览器（可能余额其实够）：真要用时会再启动一次
+                self.note(f"浏览器没启动成功（需要时再试）：{type(err).__name__}: {str(err)[:120]}")
+            try:
+                return future.result()
+            except ChallengeError as err:
+                # 直连被 Cloudflare 拦住：回到前台，在浏览器里重做一遍（先清空，避免半途加进去的商品重复）
+                session.allow_browser_fallback = True
+                session.use_browser(f"{err.message}，改用浏览器")
+                ready = self.fill_cart(session.call(lambda api: api.cart()), True)
+                self.verify_cart(ready, product)
+                return ready, None
+        finally:
+            session.allow_browser_fallback = True
+            pool.shutdown(wait=True)
+            session.sync_cookies()
 
     def mode_from_browser(self) -> str:
         """购物车页的接口内容里没认出下单按钮：用浏览器看一眼"""
@@ -730,9 +837,12 @@ def prepare(session: Session, login: Optional[Tuple[str, str]] = None, clear_car
         return None
     cleared = False
     if clear_cart and cart.items:
-        session.call(lambda api: api.clear(cart))
+        try:
+            session.call(lambda api: api.clear(cart))
+            cleared = True
+        except SiteError as err:
+            session.note(f"预热：清空购物车没成功（购买时再清一次）：{err.message}")
         cart = session.call(lambda api: api.cart())
-        cleared = True
     elif clear_cart:
         cleared = True
     if open_browser:
@@ -740,7 +850,7 @@ def prepare(session: Session, login: Optional[Tuple[str, str]] = None, clear_car
             session.use_browser()
         except Exception as err:  # noqa
             session.note(f"预热：浏览器没启动成功（购买时再试）：{type(err).__name__}")
-    session.note("预热完成：已登录，购物车已清空")
+    session.note("预热完成：已登录" + ("，购物车已清空" if cleared else ""))
     return {"cart": cart, "cleared": cleared, "at": time.time()}
 
 

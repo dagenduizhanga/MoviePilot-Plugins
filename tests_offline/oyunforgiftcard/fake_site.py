@@ -50,12 +50,16 @@ class FakeSite:
         self.token_errors = 0          # 前几次下单故意报令牌过期
         self.challenge_http = False    # 直连被 Cloudflare 质询
         self.challenge_orders_http = False  # 只有已购商品页直连被质询（真实网站上 /giris、首页就是这样）
+        self.challenge_add_http = False     # 直连加入购物车时被质询
         self.auto_complete = True      # 补差额付款后网站自己下单
         self.hidden_codes = False      # 已购商品页上兑换码要点「显示」
         self.limit_msg = ""
         self.stale_ids = set()         # 已下架的编号
         self.paid_topups: List[float] = []
         self.server_errors: Dict[str, int] = {}   # 这个地址接下来返回几次 520
+        self.remove_fail = 0           # 接下来几次删除购物车商品失败
+        self.order_drop = False        # 下单处理了但回应丢了（网络中断）
+        self.order_lost = False        # 下单请求根本没到网站（网络中断）
 
     # ------------------------------------------------------------ 状态
     def total(self) -> float:
@@ -141,7 +145,8 @@ class FakeSite:
         parsed = urlparse(path)
         route = "/" + parsed.path.strip("/") if parsed.path.strip("/") else "/"
         self.log.append((method, route, dict(data or {})))
-        if via == "http" and (self.challenge_http or (self.challenge_orders_http and route == "/profil/aldiklarim")):
+        if via == "http" and (self.challenge_http or (self.challenge_orders_http and route == "/profil/aldiklarim")
+                               or (self.challenge_add_http and route == "/basket/addBasket")):
             return Reply(403, BASE + route, "<html><title>Just a moment...</title><script>window._cf_chl_opt={}</script>",
                          {"cf-mitigated": "challenge"})
         if method == "GET":
@@ -180,6 +185,9 @@ class FakeSite:
                         "countP": i["qty"], "productPrice": f"{i['price']:.2f}"} for i in self.cart]
             return self._json(listing + listing)   # 真实网站会把同一个商品列两次
         if route == "/basket/removeBasketProduct":
+            if self.remove_fail > 0:
+                self.remove_fail -= 1
+                return self._json({"status": 0, "msg": "Ürün sepetten silinemedi"})
             key = str(data.get("productID"))
             self.cart = [item for item in self.cart if f"{item['id']}-{item['type']}" != key]
             return self._json({"status": 1, "msg": "Ürün Sepetten Silindi"})
@@ -193,6 +201,11 @@ class FakeSite:
             return self._json({"odemeYap": 0 if self.balance >= self.total() else 1, "adet": int(data.get("adet") or 1),
                                "msg": f"{self.total():.2f}", "csrf_token": self._rotate()})
         if route == "/orders/siparisTamamla":
+            if self.order_lost:
+                raise api_mod.TransportError("ConnectionResetError: 连接被重置")
+            if self.order_drop and data.get("csrf") == self.csrf and self.cart and self.balance >= self.total():
+                self.place()
+                raise api_mod.TransportError("ReadTimeout: 没有收到回应")
             if self.token_errors > 0 or data.get("csrf") != self.csrf:
                 self.token_errors = max(0, self.token_errors - 1)
                 return self._json({"post": data.get("csrf"), "session": self.csrf, "tokenref": "x"})
@@ -265,6 +278,8 @@ class FakeShop:
         self.clicked_pay = False
         self.filled_card = False
         self.snaps: List[str] = []
+        self.visited: List[str] = []
+        self.topup_direct = None
         self.overrides: Dict[str, Any] = {}
 
     def note(self, text):
@@ -273,8 +288,9 @@ class FakeShop:
     def on_site(self, url):
         return "oyunfor.com" in (url or "")
 
-    def goto(self, path, what=""):
+    def goto(self, path, what="", wait_load=True):
         self.page.url = BASE + path if path.startswith("/") else path
+        self.visited.append(path)
 
     def snap(self, name, html=True):
         self.snaps.append(name)
@@ -289,9 +305,13 @@ class FakeShop:
     def cart_button_mode(self):
         return "order" if self.site.balance >= self.site.total() else "topup"
 
-    def open_topup(self):
+    def open_topup(self, amount=None):
         # 和网站脚本一样：应付 - 余额
-        self.topup_amount = round(self.site.total() - self.site.balance, 2)
+        site_amount = round(self.site.total() - self.site.balance, 2)
+        self.topup_direct = amount is not None
+        if amount is not None:
+            assert abs(amount - site_amount) < 0.01, (amount, site_amount)
+        self.topup_amount = site_amount
         self.page.url = f"{BASE}/profil/odemeyap/{int(self.topup_amount)}/00"
         return self.topup_amount
 
@@ -313,7 +333,7 @@ class FakeShop:
     def click(self, found, frame=None, what=""):
         return True
 
-    def settle(self, timeout=8.0):
+    def settle(self, timeout=8.0, idle_max=3.0):
         pass
 
     def wait_gateway(self, interaction, ready, timeout, verify_timeout):
