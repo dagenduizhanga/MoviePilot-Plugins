@@ -1,5 +1,6 @@
 """
 端到端流程：真实 MoviePilot V2 宿主 + 真实 Chromium + 本地模拟 Oyunfor/支付网关/银行 3DS。
+2.0 起购物车和余额下单走网站接口（不开浏览器），银行卡 / 币安在余额不够时补差额。
 """
 import json
 import os
@@ -11,7 +12,7 @@ import pytest
 from app.core.event import Event
 from app.schemas.types import EventType
 
-from .conftest import CARD, codes_of, make_config, run, set_secrets, wait_idle, wait_message
+from .conftest import CARD, Site, codes_of, make_config, run, set_secrets, wait_idle, wait_message
 
 OLD_CODE = "XOLDCODE00000001"
 CATEGORY = "/apple-store/apple-store-itunes-gift-card"
@@ -19,6 +20,11 @@ CATEGORY = "/apple-store/apple-store-itunes-gift-card"
 
 def orders(site):
     return {int(k): v for k, v in site.state()["orders"].items()}
+
+
+def added(site):
+    """加入购物车的请求（POST /basket/addBasket）"""
+    return [item["data"] for item in site.posts("/basket/addBasket")]
 
 
 # ---------------------------------------------------------------- 余额
@@ -32,10 +38,10 @@ def test_dry_run_balance_stops_before_paying(oyun, site):
     state = site.state()
     assert list(orders(site)) == [1000]
     assert state["balance"] == 1500.0
-    assert not site.posts("/odeme")
+    assert not site.posts("/orders/siparisTamamla")
     run_dir = oyun.get_data_path() / "runs" / record["run"]
     names = [p.name for p in run_dir.iterdir()]
-    assert any("dry-run.jpg" in n for n in names), names
+    assert any(".html.enc" in n for n in names), names
     assert "steps.log.enc" in names
     assert all(n.endswith(".enc") for n in names), names
 
@@ -53,8 +59,8 @@ def test_balance_purchase_reveals_code_on_success_page(oyun, site):
     assert "购买成功" in final["title"] and "X01001QZ1ABCDEFG" in final["text"]
     # 含兑换码的通知不写进 MoviePilot 的消息历史
     assert final.get("save_history") is False
-    # 结算页页脚的「teşekkür ederiz」不能被当成付款成功：必须真的提交了订单
-    assert len(site.posts("/odeme")) == 1
+    # 必须真的调用了下单接口
+    assert len(site.posts("/orders/siparisTamamla")) == 1
 
 
 def test_codes_from_newest_order_not_old_ones(oyun, site):
@@ -65,8 +71,7 @@ def test_codes_from_newest_order_not_old_ones(oyun, site):
     assert OLD_CODE not in codes_of(oyun, record)
 
 
-def test_add_to_cart_dialog_flow_and_quantity(oyun, site):
-    site.set(show_buy_now="0")
+def test_quantity_two(oyun, site):
     record = run(oyun, quantity=2)
     assert record["code"] == "success", record
     assert record["total"] == 525.0
@@ -81,22 +86,11 @@ def test_leftover_cart_is_cleared(oyun, site):
     assert orders(site)[1001]["product"] == "250"
 
 
-def test_payment_option_that_is_a_button(oyun, site):
-    site.set(checkout_style="buttons")
-    oyun.init_plugin(make_config(dry_run=True))
-    record = run(oyun)
-    assert record["code"] == "dry_run", record
-    assert "Bakiye ile" in record["message"] or "bakiye ile" in record["message"]
-    assert not site.posts("/odeme")
-    oyun.init_plugin(make_config())
-    record = run(oyun)
-    assert record["code"] == "success", record
-    assert site.posts("/odeme")[-1]["data"]["method"] == "bakiye"
-
 
 # ---------------------------------------------------------------- 银行卡 + 3DS
 def _card(oyun, **extra):
-    """银行卡模式：卡信息走保险箱（相当于在安全录入页填写）"""
+    """银行卡模式：卡信息走保险箱（相当于在安全录入页填写）；余额为 0，整单都要用银行卡补"""
+    Site.set(balance="0")
     oyun.init_plugin(make_config(pay_mode="card", **extra))
     set_secrets(oyun, **CARD)
 
@@ -174,7 +168,7 @@ def test_card_app_approval(oyun, site):
 
 
 def test_saved_card(oyun, site):
-    site.set(saved_card="1", acs_mode="none")
+    site.set(saved_card="1", acs_mode="none", balance="0")
     oyun.init_plugin(make_config(pay_mode="card"))
     record = run(oyun)
     assert record["code"] == "success", record
@@ -262,7 +256,7 @@ def test_limits_and_guards(oyun, site):
     site.reset()
     record = run(oyun, amount=1000, product_url=f"{site.url}{CATEGORY}/1000-tl-tutarinda-app-store-itunes-hediye-karti")
     assert record["code"] == "failed" and "2000" in record["message"], record
-    assert not site.posts("/odeme")
+    assert not added(site)
 
 
 def test_daily_limit_and_busy(oyun, site):
@@ -334,7 +328,7 @@ def test_cloakbrowser_engine(oyun, site, monkeypatch):
     monkeypatch.setenv("CLOAKBROWSER_BINARY_PATH", os.environ["TEST_CHROMIUM"])
     monkeypatch.setenv("CLOAKBROWSER_AUTO_UPDATE", "false")
     monkeypatch.setenv("CLOAKBROWSER_SUPPRESS_FONT_WARNING", "1")
-    oyun.init_plugin(make_config(dry_run=True))
+    oyun.init_plugin(make_config(dry_run=True, direct=False))
     record = run(oyun)
     assert record["code"] == "dry_run", record
     steps = oyun._read_run_file(oyun.get_data_path() / "runs" / record["run"] / "steps.log.enc").decode("utf-8")
@@ -356,7 +350,7 @@ def test_code_sent_before_verification_page(oyun, site):
 
 # ---------------------------------------------------------------- 整页链接（分类页）里按面额挑商品
 def _cart_posts(site):
-    return [item["data"] for item in site.posts("/sepet/ekle")]
+    return added(site)
 
 
 def test_listing_url_picks_card_by_amount(oyun, site):
@@ -366,7 +360,7 @@ def test_listing_url_picks_card_by_amount(oyun, site):
     assert record["code"] == "success", record
     assert record["product"] == "100 TL App Store Card"
     assert record["total"] == 105.0
-    assert [item["product"] for item in _cart_posts(site)] == ["100"]
+    assert [item["productID"] for item in _cart_posts(site)] == ["10159"]
     assert codes_of(oyun, record) == ["X01001QZ1ABCDEFG"]
 
 
@@ -374,7 +368,7 @@ def test_listing_250_not_2500(oyun, site):
     oyun.init_plugin(make_config(product_url=f"{site.url}{CATEGORY}", amount="250"))
     record = run(oyun)
     assert record["code"] == "success", record
-    assert [item["product"] for item in _cart_posts(site)] == ["250"]
+    assert [item["productID"] for item in _cart_posts(site)] == ["10160"]
 
 
 def test_custom_amount_card(oyun, site):
@@ -383,7 +377,7 @@ def test_custom_amount_card(oyun, site):
     record = run(oyun)
     assert record["code"] == "success", record
     posted = _cart_posts(site)
-    assert posted == [{"product": "custom", "from": "liste", "tutar": "150", "kurus": "00"}]
+    assert [(item["productID"], item["tutar"]) for item in posted] == [("10161", "150.0")]
     assert record["total"] == 150.0
     assert codes_of(oyun, record) == ["X01001QZ1ABCDEFG"]
 
@@ -403,8 +397,7 @@ def test_command_url_only_uses_configured_amount_on_listing(oyun, site):
     assert record["product"] == "100 TL App Store Card"
 
 
-def test_single_product_page_url_with_dialog_and_quantity(oyun, site):
-    site.set(show_buy_now="0")
+def test_single_product_page_url_and_quantity(oyun, site):
     url = f"{site.url}{CATEGORY}/250-tl-tutarinda-app-store-itunes-hediye-karti"
     oyun.init_plugin(make_config(product_url=url, amount="250"))
     record = run(oyun, quantity=2)
@@ -519,42 +512,7 @@ def test_bank_page_needs_send_code_click_and_early_code(oyun, site):
 
 
 # ---------------------------------------------------------------- 真实分类页的几种写法
-def test_listing_rendered_by_script_with_div_buttons(oyun, site):
-    """商品列表由脚本延迟渲染、「SEPETE EKLE」是 div + 图标字体，加入购物车用 fetch 不跳页"""
-    site.set(listing_style="ajax")
-    oyun.init_plugin(make_config(product_url=f"{site.url}{CATEGORY}", amount="250"))
-    record = run(oyun)
-    assert record["code"] == "success", record
-    assert record["product"] == "250 TL App Store Card"
-    assert [(item["product"], item["from"]) for item in _cart_posts(site)] == [("250", "ajax")]
-    assert codes_of(oyun, record) == ["X01001QZ1ABCDEFG"]
 
-
-def test_script_listing_custom_amount(oyun, site):
-    site.set(listing_style="ajax")
-    oyun.init_plugin(make_config(amount="150"))
-    record = run(oyun)
-    assert record["code"] == "success", record
-    assert _cart_posts(site)[0]["tutar"] == "150" and record["total"] == 150.0
-
-
-def test_listing_without_add_buttons_falls_back_to_detail_page(oyun, site):
-    """列表上认不出「Sepete Ekle」：打开对应商品的 DETAY 详情页再买"""
-    site.set(listing_style="nobuttons")
-    oyun.init_plugin(make_config(product_url=f"{site.url}{CATEGORY}", amount="250"))
-    record = run(oyun)
-    assert record["code"] == "success", record
-    assert orders(site)[1001]["product"] == "250" and record["total"] == 262.5
-
-
-def test_failure_message_lists_what_was_seen(oyun, site):
-    """完全认不出列表时不能乱买：停下，并在失败消息里写明页面上看到了什么，方便对照真实页面调整"""
-    site.set(listing_style="empty")
-    oyun.init_plugin(make_config(product_url=f"{site.url}{CATEGORY}", amount="250"))
-    record = run(oyun)
-    assert record["code"] == "failed", record
-    assert "看到的按钮" in record["message"], record
-    assert not _cart_posts(site)
 
 
 # ---------------------------------------------------------------- 购物车 → 结算的几种写法
@@ -565,53 +523,6 @@ def test_icon_only_cart_link_and_other_cart_path(oyun, site):
     assert record["code"] == "success", record
     assert codes_of(oyun, record) == ["X01001QZ1ABCDEFG"]
 
-
-def test_dry_run_never_submits_risky_cart_button(oyun, site):
-    """购物车的下一步是写着「SATIN AL」的提交按钮：演练不点（可能直接下单），实买才点"""
-    site.set(cart_button="satinal_submit")
-    oyun.init_plugin(make_config(dry_run=True))
-    record = run(oyun)
-    assert record["code"] == "dry_run", record
-    assert "演练停在购物车" in record["message"] and "SATIN AL" in record["message"]
-    assert not site.posts("/sepet/onay") and not site.posts("/odeme")
-    oyun.init_plugin(make_config())
-    record = run(oyun)
-    assert record["code"] == "success", record
-    assert len(site.posts("/sepet/onay")) == 1
-
-
-def test_dry_run_follows_risky_named_plain_link(oyun, site):
-    """「SATIN AL」只是个普通链接：演练直接打开链接（GET 不会下单），继续走到付款前一步"""
-    site.set(cart_button="satinal_link")
-    oyun.init_plugin(make_config(dry_run=True))
-    record = run(oyun)
-    assert record["code"] == "dry_run", record
-    assert "付款前一步" in record["message"] and record["total"] == 262.5
-    assert not site.posts("/odeme")
-
-
-def test_balance_option_named_oyunfor_bakiyesi(oyun, site):
-    site.set(balance_label="Oyunfor Bakiyesi")
-    record = run(oyun)
-    assert record["code"] == "success", record
-    assert site.posts("/odeme")[-1]["data"]["method"] == "bakiye"
-
-
-
-def test_real_like_cart_page_with_alisverisi_tamamla(oyun, site):
-    """页头有「Yemeksepeti」活动链接（地址里含 sepet，不能当成购物车），购物车只有图标；
-    「Alışverişi Tamamla」在 Oyunfor 上会直接用余额下单 —— 演练绝不能点，实买才点"""
-    site.set(header_cart="icon", cart_button="tamamla_submit", cart="100")
-    oyun.init_plugin(make_config(dry_run=True, amount="100"))
-    record = run(oyun)
-    assert record["code"] == "dry_run", record
-    assert "演练停在购物车" in record["message"] and "Alışverişi Tamamla" in record["message"], record
-    assert not site.posts("/sepet/onay") and not site.posts("/odeme")
-    # 访问过的页面里不能有活动页
-    assert not [item for item in site.state()["log"] if item["path"] == "/mocanetwork/yemeksepeti"]
-    oyun.init_plugin(make_config(amount="100"))
-    record = run(oyun)
-    assert record["code"] == "success", record
 
 
 
@@ -635,11 +546,12 @@ def test_oyunfor_cart_enough_balance_order_button_not_clicked_in_dry_run(oyun, s
 def test_oyunfor_cart_enough_balance_card_mode_uses_balance(oyun, site):
     """余额够付时网站只给「Alışverişi Tamamla」（用余额下单）：设置的是银行卡也直接用余额买，不进银行卡页面"""
     site.set(cart_button="oyunfor", cart_path="/sepetim", header_cart="icon")
-    _card(oyun, dry_run=True)
+    oyun.init_plugin(make_config(pay_mode="card", dry_run=True))
+    set_secrets(oyun, **CARD)
     record = run(oyun)
     assert record["code"] == "dry_run" and "余额够付" in record["message"], record
     assert not site.posts("/orders/siparisTamamla") and not site.posts("/payment/paymentSender")
-    _card(oyun)
+    oyun.init_plugin(make_config(pay_mode="card"))
     record = run(oyun)
     assert record["code"] == "success", record
     assert record["pay_mode"] == "balance"
@@ -672,26 +584,6 @@ def test_oyunfor_cart_short_balance_goes_to_topup_page(oyun, site):
     assert not site.posts("/paytr/pay") and not site.posts("/orders/siparisTamamla")
 
 
-def test_real_cart_row_close_icon_clears_leftovers(oyun, site):
-    """真实购物车：删除只有右上角一个「×」（没有文字和提示）—— 演练留下的商品也要能清掉"""
-    site.set(cart_row_style="real", header_cart="icon", cart_button="tamamla_submit", cart="100,250")
-    oyun.init_plugin(make_config(amount="100"))
-    record = run(oyun)
-    assert record["code"] == "success", record
-    assert record["total"] == 105.0
-    assert len(site.posts("/sepet/sil")) == 2
-    assert codes_of(oyun, record) == ["X01001QZ1ABCDEFG"]
-
-
-def test_cart_quantity_is_aligned(oyun, site):
-    """加入购物车后数量变成了 2（比如网站合并了上次的同款），插件用「−」改回 1 再结算"""
-    site.set(cart_row_style="real", cart_button="tamamla_submit", add_qty="2")
-    oyun.init_plugin(make_config(amount="100"))
-    record = run(oyun)
-    assert record["code"] == "success", record
-    assert record["total"] == 105.0
-    assert [item["data"].get("op") for item in site.posts("/sepet/adet")] == ["minus"]
-
 
 # ---------------------------------------------------------------- 网站出错
 def test_cloudflare_520_is_retried(oyun, site):
@@ -710,7 +602,7 @@ def test_cloudflare_520_keeps_failing(oyun, site):
     assert record["code"] == "site_error", record
     assert "520" in record["message"] and "稍后再试" in record["message"], record
     assert "Web server" not in (record.get("product") or "")
-    assert not site.posts("/sepet/ekle")
+    assert not added(site)
 
 
 # ---------------------------------------------------------------- 机器人选面额
@@ -762,7 +654,7 @@ def test_bot_expired_or_bad_buy_button_does_not_buy(oyun, site):
     assert oyun._job is None
     oyun.handle_button(_button("buy:5000:1:ffffffffff"))  # 面额超范围
     assert oyun._job is None and "100~2000" in oyun.messages[-1]["text"]
-    assert not site.posts("/sepet/ekle")
+    assert not added(site)
 
 
 def test_verification_message_hides_card(oyun):
@@ -810,18 +702,6 @@ def test_slow_paytr_page_in_fast_mode(oyun, site):
     assert record["code"] == "success", record
     assert site.posts("/paytr/pay")[-1]["data"].get("saved") == "tok_4242"
 
-
-def test_site_redirects_to_cart_after_add_and_slow_fonts(oyun, site):
-    """加入购物车后网站自己 1 秒后跳到购物车（不抢着跳，不报 ERR_ABORTED）；网页字体下不完时截图不卡住"""
-    site.set(listing_style="ajax", add_redirect_ms="1000", cart_path="/sepetim", header_cart="icon",
-             cart_button="oyunfor", slow_font="20")
-    began = time.time()
-    record = run(oyun)
-    assert record["code"] == "success", record
-    run_dir = oyun.get_data_path() / "runs" / record["run"]
-    steps = oyun._read_run_file(run_dir / "steps.log.enc").decode("utf-8")
-    assert "截图失败" not in steps and "ERR_ABORTED" not in steps, steps
-    assert time.time() - began < 100
 
 
 
@@ -893,7 +773,7 @@ def test_code_lookup_opens_purchases_page_directly(oyun, site):
     assert record["code"] == "success", record
     assert codes_of(oyun, record) == ["X01001QZ1ABCDEFG"]
     log = site.state()["log"]
-    paid_at = max(i for i, e in enumerate(log) if e["method"] == "POST" and e["path"] == "/odeme")
+    paid_at = max(i for i, e in enumerate(log) if e["method"] == "POST" and e["path"] == "/orders/siparisTamamla")
     pages = [e["path"] for e in log[paid_at:] if e["method"] == "GET"]
     assert "/profil/aldiklarim" in pages and "/" not in pages, pages
 
@@ -917,7 +797,8 @@ def _pick_and_buy(oyun, amount, wait=0.0):
 
 
 def test_quick_buy_learns_ids_then_skips_list_page(oyun, site, monkeypatch):
-    """第一次买时从分类页记下各面额的商品编号；之后点面额就预热浏览器，点「购买」直接用编号加入购物车，不再打开分类页"""
+    """第一次买时从分类页记下各面额的商品编号；之后点面额就预热（直连），点「购买」直接用编号加入购物车，不再打开分类页。
+    余额购买只在查看兑换码时启动一次浏览器（模拟站点的兑换码要点「显示」）"""
     import app.plugins.oyunforgiftcard as plugin_module
 
     launches = []
@@ -940,7 +821,7 @@ def test_quick_buy_learns_ids_then_skips_list_page(oyun, site, monkeypatch):
     launches.clear()
     record = _pick_and_buy(oyun, 250, wait=3)
     assert record["code"] == "success", record
-    assert len(launches) == 1, "预热的浏览器应该直接拿来用"
+    assert len(launches) == 1, "只有查看兑换码时才启动浏览器"
     gets = [e["path"] for e in site.state()["log"] if e["method"] == "GET"]
     assert CATEGORY not in gets, gets
     assert site.posts("/basket/addBasket")
@@ -1051,14 +932,14 @@ def test_keepalive_site_down_retries_without_alert(oyun, site, monkeypatch):
     import app.plugins.oyunforgiftcard as plugin_module
 
     monkeypatch.setattr(plugin_module, "KEEPALIVE_RETRY_DELAY", 2)
-    site.set(cf_error_path="/", cf_error_left="99")
+    site.set(cf_error_path="/sepetim", cf_error_left="999")
     oyun.run_keepalive()
     for _ in range(3):
         time.sleep(3)
         assert _wait_check(oyun)
     assert not oyun.messages and not oyun.get_data("account")
-    homes = [e for e in site.state()["log"] if e["method"] == "GET" and e["path"] == "/"]
-    assert len(homes) >= 8
+    carts = [e for e in site.state()["log"] if e["method"] == "GET" and e["path"] == "/sepetim"]
+    assert len(carts) >= 8
 
 
 def test_keepalive_schedule_cron_and_migration(oyun):

@@ -13,14 +13,15 @@
   },
   "OyunforGiftCard": {
     "name": "Oyunfor 礼品卡购买",
-    "description": "在 oyunfor.com 自动购买 App Store 礼品卡（TL）：余额 / 币安 / 银行卡付款，验证推送给你；敏感信息全部加密。",
+    "description": "在 oyunfor.com 自动购买 App Store 礼品卡（TL）：直接调用网站接口，余额购买几秒完成；余额不够时用银行卡 / 币安补差额，验证推送给你；敏感信息全部加密。",
     "labels": "Oyunfor,App Store,礼品卡,币安",
-    "version": "1.2.3",
+    "version": "2.0.0",
     "icon": "https://raw.githubusercontent.com/dagenduizhanga/MoviePilot-Plugins/main/icons/oyunforgiftcard.png",
     "author": "dagenduizhanga",
     "level": 1,
     "history": {
-      "v1.2.3": "修复了一点点错误，提升了一丢丢体验",
+      "v2.0.0": "重构：购物车和余额下单改为直接调用网站接口（不开浏览器，几秒完成），被 Cloudflare 拦住自动改用浏览器；修复银行卡模式余额不够时误报「应付明显低于商品价格」而无法购买（现在只用银行卡补差额，付款后自动完成订单）；网站拒绝下单时把原话告诉你；令牌过期自动重试；识别缺货 / 限购；只认下单后新出现的兑换码",
+      "v1.2.3": "检查 Cookie 改用 cron 表达式",
       "v1.2.2": "修复了一点点错误，提升了一丢丢体验",
       "v1.2.1": "修复了一点点错误，提升了一丢丢体验",
       "v1.2.0": "修复了一点点错误，提升了一丢丢体验",

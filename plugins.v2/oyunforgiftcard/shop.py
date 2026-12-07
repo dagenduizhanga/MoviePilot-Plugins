@@ -1,9 +1,9 @@
 """
-Oyunfor 站点自动化（Playwright 同步接口）
+Oyunfor 浏览器操作（Playwright 同步接口）
 
-站点页面结构无法离线获取，所以这里的定位全部采用「多候选文本/属性启发式」，
-并允许用户在插件设置里用 JSON 覆盖任意一步的选择器。
-每一步都会保存截图和页面源码，便于对照真实页面调整。
+购物车、下单这些都改成直接调用网站接口了（见 api.py / flow.py），浏览器只用来：
+过 Cloudflare 质询、账号密码登录、补差额付款页 → PayTR 银行卡 / 币安付款、点「显示」查看兑换码。
+页面元素采用「多候选文本/属性启发式」定位，允许用户在插件设置里用 JSON 覆盖选择器。
 
 本模块不依赖 MoviePilot，便于单独测试。
 """
@@ -19,7 +19,6 @@ from urllib.parse import urljoin, urlparse
 BASE_URL = "https://www.oyunfor.com"
 # App Store 礼品卡分类页与商品页地址规律（来自公开的商品链接）
 CATEGORY_PATH = "/apple-store/apple-store-itunes-gift-card"
-PRODUCT_SLUG = "{amount}-tl-tutarinda-app-store-itunes-hediye-karti"
 # 订单页候选地址（找不到「Siparişlerim」链接时依次尝试）
 ORDERS_PATHS = ("/profil/aldiklarim", "/hesabim/siparislerim", "/siparislerim", "/hesabim/siparis-gecmisi",
                 "/hesabim/siparisler", "/uye/siparislerim", "/hesabim")
@@ -80,12 +79,6 @@ BUTTON_SELECTOR = "button,input[type=submit],input[type=button],a,[role=button]"
 DIALOG_SCOPE = ("[role=dialog],[role=alertdialog],.modal.show,.modal.in,.swal2-popup,.sweet-alert,.jconfirm-box,"
                 ".popup.active,.mfp-content,.fancybox-content,.offcanvas.show,.drawer.open,.drawer.active,"
                 "[class*=minicart i],[class*=mini-cart i],[class*=side-cart i],[class*=sepet-popup i],[class*=cart-popup i]")
-# 购物车页「下一步」按钮里这些字样可能直接下单：演练时不点（普通链接则直接打开链接）
-RISKY_NEXT_RE = re.compile(r"(satin al|tamamla|onayla|\bode\b|odeme yap|\bpay\b|place order|confirm|bitir)")
-# 购物车页上这些「下一步」只是去付款页。
-# 注意「Alışverişi Tamamla」不在这里：Oyunfor 上它会直接用余额下单（见下面 OYUNFOR_ORDER_BUTTON），演练绝不能点。
-SAFE_NEXT_RE = re.compile(r"^(odemeye gec|odeme adimina gec|odeme sayfasina (git|gec)|sepeti onayla|"
-                          r"kasaya git|devam et)\b")
 # Oyunfor 购物车「Sipariş Özeti」里只有一个按钮，网站按「余额够不够付」切换它（站点 custom.js 与购物车页脚本）：
 #  - 余额够：「Alışverişi Tamamla」(.siparisTamamla) → POST orders/siparisTamamla，直接用余额下单（点了就买了）
 #  - 余额不够：「Ödeme Yap」(.alisVerisiTamamlaOdemeYap) → 只跳到 /profil/odemeyap/<差额 TL>/<差额 kuruş>，不下单
@@ -98,7 +91,6 @@ OYUNFOR_PROVIDER = ".listItem"
 OYUNFOR_SEND_BUTTON = "button.paymentSender"
 # 购物车地址：按路径段精确匹配（避免把 /mocanetwork/yemeksepeti 这类当成购物车）
 CART_PATH_RE = re.compile(r"(^|/)(sepet|sepetim|sepetiniz|alisveris-sepeti|cart|basket|shopping-cart)(/|$|\.)", re.I)
-CART_PATHS = ("/sepet", "/sepetim", "/sepet.html", "/alisveris-sepeti", "/cart")
 OYUNFOR_CART_PATH = "/sepetim"
 # Oyunfor 的「已购商品」页（每笔订单和兑换码都在这里）
 OYUNFOR_ORDERS_PATH = "/profil/aldiklarim"
@@ -378,54 +370,6 @@ JS_INPUT_VALUES = r"""
     .map(el => el.value || '').filter(v => v && v.length < 80).join('\n')
 """
 
-JS_FIND_LINKS = "([hrefPart]) => {" + _JS_FOLD + r"""
-    const out = [];
-    for (const a of document.querySelectorAll('a[href]')) {
-        const href = a.href || '';
-        if (hrefPart && href.indexOf(hrefPart) < 0) continue;
-        const text = fold((a.innerText || '') + ' ' + (a.getAttribute('title') || '') + ' ' + (a.getAttribute('aria-label') || ''));
-        out.push({href, text: text.slice(0, 200), visible: visible(a)});
-    }
-    return out.slice(0, 500);
-}
-"""
-
-JS_PRODUCT_INFO = "([priceSel]) => {" + _JS_FOLD + r"""
-    const title = (() => {
-        const h1 = Array.from(document.querySelectorAll('h1')).find(visible);
-        return h1 ? h1.innerText : (document.title || '');
-    })();
-    const prices = [];
-    const push = (v, src) => { if (v) prices.push({v: String(v).slice(0, 80), src}); };
-    if (priceSel) { for (const el of document.querySelectorAll(priceSel)) { if (visible(el)) push(el.innerText || el.getAttribute('content'), 'custom'); } }
-    for (const el of document.querySelectorAll('[itemprop=price]')) push(el.getAttribute('content') ? el.getAttribute('content') + ' TL' : el.innerText, 'itemprop');
-    const meta = document.querySelector('meta[property="product:price:amount"]');
-    if (meta) push(meta.getAttribute('content') + ' TL', 'meta');
-    for (const el of document.querySelectorAll('[class*=price i],[class*=fiyat i],[id*=price i],[id*=fiyat i]')) {
-        if (!visible(el)) continue;
-        if (/(old|eski|del|strike|indirimsiz|list)/i.test(el.className || '')) continue;
-        if (el.closest('del,s,strike')) continue;
-        if (el.querySelector('[class*=price i],[class*=fiyat i]')) continue;
-        push(el.innerText, 'class');
-    }
-    const body = document.body ? document.body.innerText : '';
-    return {title, prices: prices.slice(0, 40), text: body.slice(0, 20000)};
-}
-"""
-
-JS_FIND_TOTAL = "() => {" + _JS_FOLD + r"""
-    const labels = /(genel toplam|odenecek tutar|toplam tutar|odenecek|toplam|\btutar\b|grand total|order total|total)/;
-    const out = [];
-    for (const el of document.querySelectorAll('div,li,tr,p,span,td,th,dt,dd,strong,b,label')) {
-        if (!visible(el)) continue;
-        const t = fold(el.innerText || '');
-        if (!t || t.length > 120 || !labels.test(t)) continue;
-        out.push(el.innerText.replace(/\s+/g, ' ').trim());
-    }
-    return out.slice(0, 60);
-}
-"""
-
 JS_FIND_INPUT = "([kind, overrideSel]) => {" + _JS_FOLD + r"""
     const labelText = el => {
         let t = '';
@@ -572,92 +516,6 @@ JS_BINANCE_STATE = "([ignoreIds]) => {" + _JS_FOLD + r"""
 }
 """
 
-JS_PRODUCT_CARDS = "() => {" + _JS_FOLD + r"""
-    // 「加入购物车」可能是 <a>/<button>，也可能是 div/span 做的按钮，且常常带图标、嵌套
-    const addRe = /(^|\s)(sepete ekle|sepete at|add to (cart|basket))(\s|$)/;
-    const candSel = 'a,button,input[type=submit],input[type=button],[role=button],[onclick],div[class*=btn i],span[class*=btn i],'
-        + 'div[class*=button i],span[class*=button i],[class*=sepet i],[class*=cart i],[data-action]';
-    const textOf = el => label(el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '');
-    let hits = Array.from(document.querySelectorAll(candSel)).filter(el => {
-        if (!visible(el)) return false;
-        const t = textOf(el);
-        return t.length <= 30 && addRe.test(t);
-    });
-    // 嵌套命中只留最里面的，再换成可点击的外层元素（同一个按钮只算一次）
-    hits = hits.filter(el => !hits.some(other => other !== el && el.contains(other)));
-    const adds = [];
-    for (const el of hits) {
-        const btn = el.closest('a,button,[role=button],[onclick],input[type=submit],input[type=button]') || el;
-        if (adds.indexOf(btn) < 0) adds.push(btn);
-    }
-    const cards = [];
-    for (const btn of adds) {
-        // 往上找：只包含这一个「加入购物车」按钮、且带金额文字的最大容器 = 商品卡片
-        let node = btn.parentElement, card = null;
-        for (let depth = 0; node && node !== document.body && depth < 12; depth++, node = node.parentElement) {
-            if (adds.filter(other => node.contains(other)).length > 1) break;
-            if (/\d\s*(tl|₺|try)\b/.test(fold(node.innerText || ''))) card = node;
-        }
-        if (!card) continue;
-        const raw = card.innerText || '';
-        const heading = card.querySelector('h1,h2,h3,h4,h5,h6,[class*=title i],[class*=name i],[class*=baslik i],[class*=isim i]');
-        let title = heading && visible(heading) ? heading.innerText : '';
-        if (!title || !/\d/.test(title)) title = raw.split('\n').map(t => t.trim()).find(t => t && /\d/.test(t)) || raw.split('\n')[0] || '';
-        let detail = '';
-        for (const a of card.querySelectorAll('a[href]')) {
-            if (/(detay|detail|incele)/.test(label(a.innerText || ''))) { detail = a.href; break; }
-        }
-        const inputs = Array.from(card.querySelectorAll('input')).filter(el => visible(el) && !el.disabled
-            && !/^(hidden|submit|button|checkbox|radio)$/i.test(el.type || ''))
-            .map(el => ({id: mark(el), placeholder: el.getAttribute('placeholder') || '', name: el.name || '', type: el.type || ''}));
-        const disabled = isDisabled(btn);
-        cards.push({add: mark(btn), title: title.replace(/\s+/g, ' ').trim().slice(0, 160),
-                    text: raw.replace(/\s+/g, ' ').trim().slice(0, 400), detail, inputs, disabled});
-    }
-    return cards;
-}
-"""
-
-# 列表页的「DETAY」链接（认不出加入购物车按钮时，退而打开对应商品的详情页）
-# 分类页上每张卡片「SEPETE EKLE」按钮带的商品信息（Oyunfor：div.addToCart[data-id][data-type][data-price][data-name]）
-JS_CATALOG = r"""
-() => {
-    const out = [], seen = {};
-    for (const b of document.querySelectorAll('.addToCart[data-id], [data-id][data-type][data-name]')) {
-        const id = (b.getAttribute('data-id') || '').trim();
-        const name = (b.getAttribute('data-name') || '').trim();
-        if (!id || !name || seen[id]) continue;
-        seen[id] = 1;
-        out.push({id, name, type: (b.getAttribute('data-type') || '1').trim(), price: b.getAttribute('data-price') || '',
-                  options: (b.getAttribute('data-options') || '[]').trim()});
-    }
-    return out;
-}
-"""
-
-# 和网站「SEPETE EKLE」发的一模一样的请求：表单格式 POST basket/addBasket（网站自己也不带 csrf）
-JS_ADD_BASKET = r"""
-async ([id, type, count]) => {
-    const base = (typeof site_url === 'string' && site_url) ? site_url : (location.origin + '/');
-    const body = new URLSearchParams({productID: id, productType: type, secenekler: '', counts: String(count),
-                                      tutar: '0', optionsc: '', sideProductId: '0'});
-    try {
-        const r = await fetch(base + 'basket/addBasket', {method: 'POST', credentials: 'same-origin',
-            headers: {'Content-type': 'application/x-www-form-urlencoded'}, body: body.toString()});
-        const text = await r.text();
-        if (r.status !== 200) return {ok: false, error: 'HTTP ' + r.status};
-        let j = null;
-        try { j = JSON.parse(text); } catch (e) { return {ok: false, error: '返回的不是 JSON：' + text.slice(0, 80)}; }
-        if (j && !Array.isArray(j) && (j.msg || j.limitmsg)) return {ok: false, error: String(j.msg || j.limitmsg).slice(0, 160)};
-        if (j && !Array.isArray(j) && (j.tokenref || j.yonlendir)) return {ok: false, error: '网站要求刷新页面或登录'};
-        return {ok: true};
-    } catch (e) {
-        return {ok: false, error: String(e).slice(0, 160)};
-    }
-}
-"""
-
-
 def parse_catalog(items: Iterable[Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
     """
     从分类页读到的商品信息里挑出固定面额的 App Store 卡：{面额: {"id", "type", "price", "title"}}。
@@ -682,105 +540,6 @@ def parse_catalog(items: Iterable[Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
                        "price": price, "title": name}
     return table
 
-
-JS_DETAIL_LINKS = "() => {" + _JS_FOLD + r"""
-    const links = Array.from(document.querySelectorAll('a[href]')).filter(a => visible(a)
-        && /^(detay|detaylar|detail|details|incele|urunu incele)$/.test(label(a.innerText || a.getAttribute('title') || '')));
-    const out = [];
-    for (const a of links) {
-        let node = a.parentElement, card = null;
-        for (let depth = 0; node && node !== document.body && depth < 12; depth++, node = node.parentElement) {
-            if (links.filter(other => node.contains(other)).length > 1) break;
-            if (/\d\s*(tl|₺|try)\b/.test(fold(node.innerText || ''))) card = node;
-        }
-        if (!card) continue;
-        const raw = card.innerText || '';
-        const heading = card.querySelector('h1,h2,h3,h4,h5,h6,[class*=title i],[class*=name i],[class*=baslik i],[class*=isim i]');
-        let title = heading && visible(heading) ? heading.innerText : '';
-        if (!title || !/\d/.test(title)) title = raw.split('\n').map(t => t.trim()).find(t => t && /\d/.test(t)) || '';
-        out.push({title: title.replace(/\s+/g, ' ').trim().slice(0, 160), href: a.href, inputs: []});
-    }
-    return out;
-}
-"""
-
-# 页面上有几个不同的价格（列表页通常很多，单个商品页通常一个）
-JS_PRICE_COUNT = "() => {" + _JS_FOLD + r"""
-    const seen = new Set();
-    for (const el of document.querySelectorAll('[class*=price i],[class*=fiyat i]')) {
-        if (!visible(el) || el.closest('del,s,strike') || /(old|eski|strike|indirimsiz)/i.test(el.className || '')) continue;
-        if (el.querySelector('[class*=price i],[class*=fiyat i]')) continue;
-        const t = fold(el.innerText || '');
-        if (/\d/.test(t) && /(tl|₺|try)/.test(t)) seen.add(el);
-    }
-    return seen.size;
-}
-"""
-
-# 指向购物车的链接（文字或纯图标），按地址判断
-JS_CART_LINK = r"""
-() => {
-    const seg = /(^|\/)(sepet|sepetim|sepetiniz|alisveris-sepeti|cart|basket|shopping-cart)(\/|$|\.)/i;
-    const ok = a => {
-        const h = (a.getAttribute('href') || '').toLowerCase();
-        if (!h || /(ekle|add|sil|remove|javascript)/.test(h)) return false;
-        try { return seg.test(new URL(a.href, location.href).pathname); } catch (e) { return false; }
-    };
-    const all = Array.from(document.querySelectorAll('a[href]')).filter(ok);
-    const vis = all.filter(a => { const r = a.getBoundingClientRect(); return r.width > 1 && r.height > 1; });
-    const pick = vis[0] || all[0];
-    return pick ? pick.href : null;
-}
-"""
-
-# 购物车商品行上的「×」删除按钮（没有文字、只有符号或图标）
-JS_CART_REMOVE = "() => {" + _JS_FOLD + r"""
-    const iconText = /^[×✕✖✗xX]$/;
-    const clsRe = /(remove|delete|trash|close|times|\bsil\b|kaldir|cikar)/i;
-    const cands = Array.from(document.querySelectorAll('a,button,span,i,div,[role=button]')).filter(el => {
-        if (!visible(el)) return false;
-        const t = (el.innerText || '').trim();
-        if (t.length > 2) return false;
-        const meta = (typeof el.className === 'string' ? el.className : '') + ' ' + (el.getAttribute('aria-label') || '')
-            + ' ' + (el.getAttribute('title') || '');
-        return iconText.test(t) || (t === '' && clsRe.test(meta));
-    });
-    for (const el of cands) {
-        if (el.closest('[role=dialog],.modal,header,nav')) continue;
-        // 只认购物车商品行里的：行里要有数量 / 输入框和价格
-        let node = el.parentElement;
-        for (let depth = 0; node && depth < 6; depth++, node = node.parentElement) {
-            const text = fold(node.innerText || '');
-            if ((node.querySelector('input') || /\badet\b|quantity|\bqty\b/.test(text)) && /\d\s*(tl|₺)/.test(text)) {
-                const btn = el.closest('a,button,[role=button],[onclick]') || el;
-                return {id: mark(btn), text: '×'};
-            }
-        }
-    }
-    return null;
-}
-"""
-
-# 购物车里的数量框（「Adet」+ −/+ 按钮）
-JS_CART_QTY = "() => {" + _JS_FOLD + r"""
-    const out = [];
-    for (const el of document.querySelectorAll('input')) {
-        if (!visible(el) || el.disabled || !/^(text|number|tel|)$/i.test(el.getAttribute('type') || '')) continue;
-        if (!/^\d{1,2}$/.test((el.value || '').trim())) continue;
-        const desc = fold([el.name, el.id, typeof el.className === 'string' ? el.className : '',
-                           el.getAttribute('aria-label'), el.getAttribute('placeholder')].join(' '));
-        let near = '', node = el.parentElement;
-        for (let i = 0; i < 3 && node; i++, node = node.parentElement) near += ' ' + fold(node.innerText || '');
-        const box = el.parentElement;
-        const btns = box ? Array.from(box.querySelectorAll('a,button,span,[role=button]')).filter(visible) : [];
-        const minus = btns.find(b => /^[−\-–]$/.test((b.innerText || '').trim()));
-        const plus = btns.find(b => /^\+$/.test((b.innerText || '').trim()));
-        if (!/(adet|qty|quantity|miktar|piece)/.test(desc) && !/\badet\b/.test(near) && !(minus && plus)) continue;
-        out.push({id: mark(el), value: parseInt(el.value, 10), minus: minus ? mark(minus) : null, plus: plus ? mark(plus) : null});
-    }
-    return out;
-}
-"""
 
 # 失败时报告「插件在页面上看到了什么」，方便对照真实页面调整
 JS_PAGE_SUMMARY = "() => {" + _JS_FOLD + r"""
@@ -841,7 +600,6 @@ PAGE_LOAD_MAX = 6.0
 GATEWAY_WAIT = 45.0        # 点「进入支付页」后，等 PayTR 页面上出现已保存的卡 / 卡表单
 GATEWAY_VERIFY_GRACE = 8.0  # 支付页上只有「doğrulama」之类的字样、没有输入框时，先等这么久再告诉用户（多半只是加载中的提示）
 TOPUP_BUTTON_WAIT = 20.0   # 补差额页选了付款方式后，等付款渠道和「Ödeme Yap」按钮
-ADD_REDIRECT_WAIT = 10.0   # 点「加入购物车」后，等网站自己跳到购物车
 # 平常步骤的截图最多等几秒；连续失败这么多次，本次运行后面的平常截图就跳过（出错时的截图不受影响）
 ROUTINE_SNAP_TIMEOUT = 4.0
 ROUTINE_SNAP_MAX_FAILS = 2
@@ -912,6 +670,8 @@ class PurchaseResult:
     steps: List[str] = field(default_factory=list)
     # 实际付款方式（余额够付时即使设置的是银行卡 / 币安，也直接用余额下单）
     paid_by: str = ""
+    # 余额不够时用银行卡 / 币安补的差额（TL）
+    charge: Optional[float] = None
 
 
 class FlowError(Exception):
@@ -1068,13 +828,6 @@ class OyunforShop:
         # 填过卡信息的 frame 与输入框（截图时遮挡）
         self.card_frame: Any = None
         self.card_masks: List[Any] = []
-        # 在列表页选中的商品卡片
-        self.chosen_card: Optional[Dict[str, Any]] = None
-        # Oyunfor 购物车：余额够时的「Alışverişi Tamamla」（点了就用余额下单）；进补差额页前读到的购物车总额
-        self.balance_order_button: Optional[Dict[str, Any]] = None
-        self.cart_total: Optional[float] = None
-        # 这次打开分类页时读到的商品编号（插件存下来，下次直接加入购物车用）
-        self.catalog_seen: List[Dict[str, Any]] = []
 
     # ------------------------------------------------------------ 基础
     def note(self, text: str):
@@ -1440,498 +1193,6 @@ class OyunforShop:
         buttons = "、".join(info.get("buttons") or []) or "（无）"
         return f"页面「{info.get('h1') or info.get('title')}」（{info.get('path')}）上看到的按钮：{buttons[:300]}"
 
-    def wait_products(self, timeout: float = 15.0) -> List[Dict[str, Any]]:
-        """商品列表可能是脚本加载 / 滚动懒加载的：等卡片出现、数量稳定"""
-        deadline = time.time() + timeout * self.wait_scale
-        cards = self.product_cards()
-        last = -1
-        while time.time() < deadline:
-            if cards and len(cards) == last:
-                break
-            last = len(cards)
-            try:
-                self.page.evaluate("() => window.scrollBy(0, Math.max(400, window.innerHeight))")
-                # 已经有商品了只是确认数量稳定，等短一点
-                self.page.wait_for_timeout(400 if cards else 1000)
-            except Exception:  # noqa
-                time.sleep(1)
-            cards = self.product_cards()
-        try:
-            self.page.evaluate("() => window.scrollTo(0, 0)")
-        except Exception:  # noqa
-            pass
-        return cards
-
-    def product_cards(self) -> List[Dict[str, Any]]:
-        try:
-            cards = self.page.evaluate(JS_PRODUCT_CARDS) or []
-        except Exception as err:  # noqa
-            self.note(f"识别商品卡片失败：{str(err)[:120]}")
-            return []
-        return [card for card in cards if isinstance(card, dict)]
-
-    def read_catalog(self) -> List[Dict[str, Any]]:
-        """读当前分类页上每张卡片的商品编号、价格（读不到返回空列表）"""
-        try:
-            items = self.page.evaluate(JS_CATALOG) or []
-        except Exception:  # noqa
-            return []
-        return [item for item in items if isinstance(item, dict)]
-
-    def add_by_id(self, item: Dict[str, Any], quantity: int) -> str:
-        """用商品编号直接加入购物车（和网站按钮发的请求一样）。成功返回空串，失败返回原因"""
-        try:
-            result = self.page.evaluate(JS_ADD_BASKET, [str(item["id"]), str(item.get("type") or "1"),
-                                                        max(1, int(quantity))])
-        except Exception as err:  # noqa
-            return f"{type(err).__name__}: {str(err)[:120]}"
-        if isinstance(result, dict) and result.get("ok"):
-            return ""
-        return str((result or {}).get("error") or "未知原因") if isinstance(result, dict) else "未知原因"
-
-    def quick_add(self, item: Dict[str, Any], quantity: int) -> bool:
-        """
-        用保存好的商品编号直接加入购物车，再打开购物车核对（商品名、总额都对得上才算）。
-        对不上就清空购物车，返回 False，由调用方改走打开商品列表的老办法。
-        """
-        title = str(item.get("title") or "")
-        self.note(f"用保存的商品编号直接加入购物车：{title}（编号 {item.get('id')}）× {quantity}")
-        error = self.add_by_id(item, quantity)
-        if error and any(re.search(p, fold(error)) for p in OUT_OF_STOCK_TEXT + [r"stok"]):
-            raise FlowError("out_of_stock", f"商品缺货（网站提示：{error}）")
-        if error:
-            self.note(f"直接加入购物车没成功（{error}），改为打开商品列表")
-            return False
-        self.goto(self.overrides.get("cart_url") or OYUNFOR_CART_PATH, "购物车")
-        text = fold(self.page_text().get("text"))
-        total = self.read_total()
-        price = item.get("price")
-        expected = price * quantity if isinstance(price, (int, float)) else None
-        face = re.match(r"\s*(\d{2,5})", title)
-        named = bool(title) and (fold(title) in text or bool(face and amount_pattern(int(face.group(1))).search(text)
-                                                              and re.search(r"(app ?store|itunes)", text)))
-        if expected is not None and total is not None:
-            ok = named and abs(total - expected) <= 1.0
-        else:
-            ok = bool(title) and fold(title) in text
-        if not ok:
-            self.note(f"购物车里的商品或总额和保存的对不上（总额 {total}，应为 {expected}），清空后改为打开商品列表")
-            self.clear_cart()
-            return False
-        self.snap("cart")
-        return True
-
-    def resolve_product(self, amount: Optional[int], product_url: str = "",
-                        pick_amount: Optional[int] = None) -> Product:
-        """
-        打开商品所在页面并确定要买哪一个。
-        链接可以是分类页（整页列表，按面额挑卡片），也可以是单个商品页；不填链接时打开 App Store 分类页。
-        :param amount: 要买的面额（商品页上的面额必须与它一致）
-        :param pick_amount: 只用来在列表页里挑商品的面额（命令只给了链接时，用设置里的面额）
-        """
-        want = amount or pick_amount
-        self.chosen_card = None
-        url = product_url or self.overrides.get("category_url") or CATEGORY_PATH
-        self.goto(url, "商品页" if product_url else "礼品卡分类页")
-        cards = self.wait_products()
-        self.catalog_seen = self.read_catalog()
-        self.snap("listing" if len(cards) >= 2 else "product-page")
-        if cards:
-            self.note(f"页面上有 {len(cards)} 个商品：" + "；".join(card.get("title", "")[:40] for card in cards[:8]))
-        if want:
-            card, custom = pick_card(cards, want)
-            if card:
-                return self._use_card(card, want, custom)
-        try:
-            details = [d for d in (self.page.evaluate(JS_DETAIL_LINKS) or []) if isinstance(d, dict)]
-        except Exception:  # noqa
-            details = []
-        if want and details and len(cards) < 2:
-            # 认不出列表上的「Sepete Ekle」：打开对应商品的详情页再买
-            detail, custom = pick_card(details, want)
-            if detail and not custom:
-                self.note(f"列表上没认出加入购物车按钮，打开「{detail['title']}」的详情页")
-                self.goto(detail["href"], "商品详情页")
-                product = self.inspect_product()
-                if product.face_value and product.face_value != want:
-                    self.snap("product-mismatch")
-                    raise FlowError("failed", f"详情页面额为 {product.face_value} TL，与要买的 {want} TL 不符，已停止")
-                product.face_value = product.face_value or want
-                if not product.title or not re.search(rf"(?<!\d){want}(?!\d)", fold(product.title)):
-                    product.title = detail["title"]
-                return product
-        try:
-            prices = int(self.page.evaluate(JS_PRICE_COUNT) or 0)
-        except Exception:  # noqa
-            prices = 0
-        if len(cards) >= 2 or len(details) >= 2 or prices >= 3:
-            if not cards:
-                self.snap("listing-unrecognized")
-                raise FlowError("failed", "这是商品列表页，但没认出可以买的商品。" + self.page_summary())
-            if not want:
-                raise FlowError("failed", "这是商品列表页，请同时填写面额，插件才知道买哪一个")
-            titles = "；".join(card.get("title", "")[:30] for card in cards[:10])
-            raise FlowError("failed", f"页面里没有 {want} TL 的商品，也没有能填这个金额的自定义金额商品。页面上的商品：{titles}")
-        if not product_url:
-            if not amount:
-                raise FlowError("failed", "没有指定面额或商品链接")
-            # 分类页结构没认出来：退回按链接找商品页
-            self.goto(self._find_product_link(amount), "商品页")
-        product = self.inspect_product()
-        if amount and product.face_value and product.face_value != amount:
-            self.snap("product-mismatch")
-            raise FlowError("failed", f"商品页面额为 {product.face_value} TL，与要买的 {amount} TL 不符，已停止")
-        if amount and not product.face_value:
-            product.face_value = amount
-        return product
-
-    def _find_product_link(self, amount: int) -> str:
-        category = self.overrides.get("category_url") or CATEGORY_PATH
-        self.goto(category, "礼品卡分类页")
-        self.snap("category")
-        pattern = amount_pattern(amount)
-        slug = re.compile(rf"/{amount}-tl[-/]", re.I)
-        try:
-            links = self.page.evaluate(JS_FIND_LINKS, ["/apple-store/"]) or []
-        except Exception:  # noqa
-            links = []
-        fallback = None
-        for link in links:
-            href = link.get("href") or ""
-            if href.rstrip("/").endswith(CATEGORY_PATH):
-                continue
-            if pattern.search(link.get("text") or ""):
-                self.note(f"在分类页找到 {amount} TL 商品：{href}")
-                return href
-            if fallback is None and slug.search(href):
-                fallback = href
-        if fallback:
-            self.note(f"按链接规律找到 {amount} TL 商品：{fallback}")
-            return fallback
-        guess = f"{CATEGORY_PATH}/{PRODUCT_SLUG.format(amount=amount)}"
-        self.note(f"分类页没有找到 {amount} TL 商品，按地址规律直接打开：{guess}")
-        return guess
-
-    def _use_card(self, card: Dict[str, Any], amount: int, custom: bool) -> Product:
-        title = card.get("title") or ""
-        rest = (card.get("text") or "").replace(title, " ", 1)
-        prices = find_money(rest)
-        product = Product(url=self.page.url, title=title, face_value=amount,
-                          price=float(amount) if custom and not prices else (prices[0] if prices else None))
-        text = fold(card.get("text"))
-        product.in_stock = not (card.get("disabled") or any(re.search(p, text) for p in OUT_OF_STOCK_TEXT))
-        self.chosen_card = {"title": title, "custom": custom, "listing_url": self.page.url, "amount": amount}
-        self.note(f"选中商品：{title}" + ("（自定义金额，填 " + str(amount) + " TL）" if custom else "")
-                  + f"；价格：{product.price if product.price is not None else '未识别'}；"
-                  + f"库存：{'有' if product.in_stock else '无'}")
-        return product
-
-    def _refind_card(self) -> Optional[Dict[str, Any]]:
-        chosen = self.chosen_card or {}
-        cards = self.product_cards()
-        for card in cards:
-            if card.get("title") == chosen.get("title"):
-                return card
-        card, _ = pick_card(cards, chosen.get("amount") or 0)
-        return card
-
-    def _add_from_listing(self, quantity: int):
-        """在列表页点选中卡片自己的「Sepete Ekle」，数量 > 1 时点多次"""
-        chosen = self.chosen_card
-        listing = chosen["listing_url"].split("#")[0]
-        for index in range(max(1, quantity)):
-            if index and self.page.url.split("#")[0] != listing:
-                self.goto(listing, "商品列表")
-            card = self._refind_card()
-            if not card:
-                self.snap("card-missing")
-                raise FlowError("failed", f"找不到「{chosen['title']}」这张商品卡片了")
-            if chosen["custom"]:
-                inputs = card.get("inputs") or []
-                if not inputs:
-                    raise FlowError("failed", "自定义金额商品没有金额输入框")
-                self._fill(inputs[0], str(chosen["amount"]), "金额", digits=True)
-                if len(inputs) > 1:
-                    self._fill(inputs[1], "00", "金额小数", digits=True)
-            if not self.click({"id": card["add"], "text": "sepete ekle"}, what=f"加入购物车（{card['title'][:40]}）"):
-                raise FlowError("failed", "点击「Sepete Ekle」失败")
-            self.settle(6)
-            self.pause(0.8, 1.5)
-        if quantity > 1:
-            self.note(f"已加入购物车 {quantity} 次")
-
-    def inspect_product(self) -> Product:
-        price_sel = ",".join(self.override_selectors("price")) or None
-        try:
-            info = self.page.evaluate(JS_PRODUCT_INFO, [price_sel]) or {}
-        except Exception:  # noqa
-            info = {}
-        title = (info.get("title") or "").strip()
-        product = Product(url=self.page.url, title=title[:200])
-        face = re.search(r"(?<![\d.,])(\d{2,5})(?:[.,]0{1,2})?\s*(?:tl|₺|try)(?![a-z0-9])", fold(title))
-        if face and re.search(r"(app ?store|itunes|apple)", fold(title)):
-            product.face_value = int(face.group(1))
-        for item in info.get("prices") or []:
-            raw = str(item.get("v") or "")
-            values = find_money(raw)
-            if not values and (item.get("src") != "class" or re.fullmatch(r"\s*[\d.,]+\s*", raw)):
-                values = [parse_number(raw)]
-            values = [v for v in values if v]
-            if values:
-                product.price = values[0]
-                break
-        text = fold(info.get("text"))
-        if any(re.search(p, text) for p in OUT_OF_STOCK_TEXT):
-            product.in_stock = False
-        elif self.find("buy_now", maxLen=40) or self.find("add_to_cart", maxLen=40):
-            product.in_stock = True
-        self.note(f"商品：{product.title or '（无标题）'}；价格：{product.price if product.price is not None else '未识别'}；"
-                  f"库存：{ {True: '有', False: '无', None: '未知'}[product.in_stock] }")
-        return product
-
-    def read_total(self) -> Optional[float]:
-        for selector in self.override_selectors("total"):
-            try:
-                values = find_money(self.page.locator(selector).first.inner_text(timeout=3000))
-                if values:
-                    return values[0]
-            except Exception:  # noqa
-                continue
-        try:
-            lines = self.page.evaluate(JS_FIND_TOTAL) or []
-        except Exception:  # noqa
-            lines = []
-        # 优先「Genel Toplam / Ödenecek Tutar」，其次「Toplam」
-        ranked = sorted(lines, key=lambda s: (0 if re.search(r"(genel toplam|odenecek)", fold(s)) else
-                                              1 if re.search(r"toplam", fold(s)) else 2, len(s)))
-        for line in ranked:
-            values = find_money(line)
-            if values:
-                return values[-1]
-        return None
-
-    # ------------------------------------------------------------ 下单
-    def set_quantity(self, quantity: int) -> bool:
-        if quantity <= 1:
-            return True
-        found = self._find_input("quantity")
-        if not found:
-            return False
-        try:
-            locator = self.page.locator(f'[data-mpx="{found["id"]}"]').first
-            locator.fill(str(quantity))
-            locator.dispatch_event("change")
-            self.note(f"数量设为 {quantity}")
-            return True
-        except Exception as err:
-            self.note(f"设置数量失败：{str(err)[:100]}")
-            return False
-
-    def open_cart(self) -> bool:
-        """打开购物车页，返回是否像购物车"""
-        if self._looks_like_cart():
-            return True
-        cart = self.overrides.get("cart_url")
-        if cart:
-            self.goto(cart, "购物车")
-            return self._looks_like_cart()
-        # 1. 页面上指向购物车的链接（文字或纯图标都行），按地址找
-        try:
-            href = self.page.evaluate(JS_CART_LINK)
-        except Exception:  # noqa
-            href = None
-        if href:
-            self.goto(href, "购物车")
-            if self._looks_like_cart():
-                return True
-        # 2. 按文字找
-        if self.find_and_click("go_cart", "购物车", maxLen=30, exclude=[r"ekle"]):
-            self.settle()
-            if self._looks_like_cart():
-                return True
-        # 3. 常见地址
-        for path in CART_PATHS:
-            self.goto(path, "购物车")
-            if self._looks_like_cart():
-                return True
-        self.note("没有找到购物车页面。" + self.page_summary())
-        return False
-
-    def clear_cart(self) -> int:
-        """清空购物车（尽力而为），避免演练或失败留下的商品混进本次订单"""
-        if not self.open_cart():
-            self.note("没有找到购物车页面，跳过清空购物车")
-            return 0
-        removed = 0
-        icon_sel = ("button[class*=remove i],a[class*=remove i],button[class*=delete i],a[class*=delete i],"
-                    "button[class*=trash i],a[class*=trash i],[data-action*=remove i],[data-action*=delete i]")
-        for _ in range(12):
-            found = self.find("remove_item", maxLen=25)
-            if not found:
-                try:
-                    locator = self.page.locator(icon_sel).first
-                    if locator.count() and locator.is_visible():
-                        marker = locator.evaluate("el => { el.setAttribute('data-mpx', 'r' + Math.random().toString(36).slice(2, 9)); return el.getAttribute('data-mpx'); }")
-                        found = {"id": marker, "text": "删除图标"}
-                except Exception:  # noqa
-                    found = None
-            if not found:
-                # 商品行右上角只有一个「×」
-                try:
-                    found = self.page.evaluate(JS_CART_REMOVE)
-                except Exception:  # noqa
-                    found = None
-            if not found:
-                break
-            if not self.click(found, what=f"移出购物车（{found.get('text')}）"):
-                break
-            removed += 1
-            self.pause(0.8, 1.4)
-            confirm = self.find("confirm_dialog", maxLen=20, scope=DIALOG_SCOPE)
-            if confirm:
-                self.click(confirm, what=f"确认删除（{confirm.get('text')}）")
-            self.settle(6)
-        if removed:
-            self.note(f"购物车已清理 {removed} 次")
-            self.snap("cart-cleared")
-        return removed
-
-    def align_cart_quantity(self, quantity: int) -> bool:
-        """购物车里只有一行商品、但「Adet」数量不对时，改成要买的数量（优先点 −/+，其次直接改输入框）"""
-        for _ in range(12):
-            try:
-                items = self.page.evaluate(JS_CART_QTY) or []
-            except Exception:  # noqa
-                return False
-            if len(items) != 1:
-                return False
-            item = items[0]
-            current = int(item.get("value") or 0)
-            if current == quantity:
-                return True
-            button = item.get("minus") if current > quantity else item.get("plus")
-            self.note(f"购物车里的数量是 {current}，改成 {quantity}")
-            if button:
-                self.click({"id": button, "text": "−" if current > quantity else "+"},
-                           what="减少数量" if current > quantity else "增加数量")
-            else:
-                locator = self.page.locator(f'[data-mpx="{item["id"]}"]').first
-                try:
-                    locator.fill(str(quantity))
-                    locator.dispatch_event("change")
-                    locator.press("Enter")
-                except Exception:  # noqa
-                    return False
-            self.settle(5)
-            self.pause(0.6, 1.2)
-        return False
-
-    def _proceed(self, found: Dict[str, Any], dry_run: bool, what: str):
-        """
-        点「去结算」类按钮。演练时，按钮文字像「Satın Al / Tamamla / Onayla / Öde」的不点：
-        是普通链接就直接打开链接（GET，不会下单），是提交按钮就停下。
-        """
-        text = found.get("text") or ""
-        href = (found.get("href") or "").strip()
-        if dry_run and RISKY_NEXT_RE.search(text) and not SAFE_NEXT_RE.search(text):
-            if href and not href.lower().startswith(("javascript", "#")):
-                self.note(f"演练：「{text}」是普通链接，直接打开（不提交任何表单）")
-                self.goto(urljoin(self.page.url, href), "结算页")
-                return
-            self.snap("dry-run-stop")
-            raise FlowError("dry_run", f"演练停在购物车：下一步按钮「{text}」会提交表单，可能直接下单，演练不点它（没有付款）。"
-                                       "关掉演练模式后会继续往下走。" + self.page_summary())
-        if not self.click(found, what=f"{what}（{text}）"):
-            raise FlowError("failed", f"点击「{text}」失败。" + self.page_summary())
-        self.settle()
-
-    def start_checkout(self, quantity: int, dry_run: bool = False, in_cart: bool = False) -> None:
-        """商品页 → （购物车）→ 结算页。in_cart：商品已经直接加进购物车、现在就在购物车页"""
-        if in_cart:
-            self._to_checkout(quantity, dry_run)
-            return
-        if getattr(self, "chosen_card", None):
-            self._add_from_listing(quantity)
-        else:
-            if quantity > 1 and not self.set_quantity(quantity):
-                raise FlowError("failed", "商品页没有找到数量输入框，无法一次购买多张（可改为分多次购买）")
-            # 演练时优先「加入购物车」（不会下单），实买时优先「立即购买」
-            order = (("add_to_cart", "加入购物车"), ("buy_now", "立即购买"))
-            if not dry_run:
-                order = order[::-1]
-            if not any(self.find_and_click(key, what, maxLen=40) for key, what in order):
-                self.snap("product-no-button")
-                raise FlowError("failed", "没有认出商品卡片，也没找到「Hemen Al / Sepete Ekle」按钮。" + self.page_summary())
-        self.settle()
-        # Oyunfor 加入购物车成功后会自己跳到 /sepetim（提示框显示约 1 秒后）：等它跳，
-        # 不要抢着自己去打开购物车（两次跳转撞在一起会报 ERR_ABORTED，还多加载一遍）
-        if self.wait_until(lambda: bool(CART_PATH_RE.search(urlparse(self.page.url).path))
-                           or self._looks_like_checkout()
-                           or self.find("checkout", maxLen=40, scope=DIALOG_SCOPE)
-                           or self.find("go_cart", maxLen=40, scope=DIALOG_SCOPE, exclude=[r"ekle"]),
-                           ADD_REDIRECT_WAIT):
-            self.settle()
-        self.pause(1.0, 2.0)
-        if not self._looks_like_checkout() and not self._looks_like_cart():
-            # 还停在商品页 / 列表页：可能弹出了「已加入购物车」对话框或侧边小购物车
-            found = (self.find("checkout", maxLen=40, scope=DIALOG_SCOPE)
-                     or self.find("go_cart", maxLen=40, scope=DIALOG_SCOPE, exclude=[r"ekle"]))
-            if found:
-                self.snap("added-dialog")
-                self._proceed(found, dry_run, "对话框")
-            else:
-                self.open_cart()
-            self.pause()
-        self._to_checkout(quantity, dry_run)
-
-    def _to_checkout(self, quantity: int, dry_run: bool) -> None:
-        """购物车页 → 结算页（补差额付款页 / 余额下单按钮）"""
-        # 购物车页：继续到结算
-        self.balance_order_button = None
-        self.cart_total = None
-        for _ in range(3):
-            if self._looks_like_checkout():
-                break
-            if not self._looks_like_cart():
-                break
-            self.align_cart_quantity(quantity)
-            self.snap("cart")
-            # Oyunfor 真实购物车：按按钮的 class 判断，比按文字可靠
-            order_button = self._visible_marked(OYUNFOR_ORDER_BUTTON)
-            if order_button:
-                # 余额够：这个按钮一点就用余额下单。不当成「去结算」点，交给付款步骤（演练会停在它前面）
-                self.cart_total = self.read_total()
-                self.balance_order_button = order_button
-                self.note(f"购物车按钮是「{order_button.get('text')}」：余额够付，点它会直接用余额下单")
-                return
-            topup_button = self._visible_marked(OYUNFOR_TOPUP_BUTTON)
-            if topup_button:
-                # 余额不够：「Ödeme Yap」只是跳到补差额付款页，不会下单，演练也可以点
-                self.cart_total = self.read_total()
-                self.note(f"购物车按钮是「{topup_button.get('text')}」：余额不够，先去付款页补差额（这一步不下单）")
-                if not self.click(topup_button, what=f"去付款页（{topup_button.get('text')}）"):
-                    raise FlowError("failed", f"点击「{topup_button.get('text')}」失败。" + self.page_summary())
-                try:
-                    self.page.wait_for_url(TOPUP_PATH_RE, timeout=15000)
-                except Exception:  # noqa
-                    pass
-                self.settle()
-                self.pause()
-                match = TOPUP_PATH_RE.search(self.page.url or "")
-                if match:
-                    self.note(f"进入补差额付款页，需要付 {int(match.group(1))}.{match.group(2)[:2].ljust(2, '0')} TL")
-                    # 付款方式方块可能晚一点才出来：等它，不要只看一眼就判定「没有进入结算页」
-                    self.wait_until(self._looks_like_checkout, TOPUP_BUTTON_WAIT)
-                continue
-            found = self.find("checkout", maxLen=40, exclude=[r"alisverise devam", r"continue shopping"])
-            if not found:
-                break
-            self._proceed(found, dry_run, "去结算")
-            self.pause()
-        self.snap("checkout")
-        if not self._looks_like_checkout():
-            raise FlowError("failed", "没有进入结算页（没有找到付款方式）。" + self.page_summary())
-
     def _visible_marked(self, selector: str) -> Optional[Dict[str, Any]]:
         """按 CSS 选择器找第一个可见元素，打上 data-mpx 标记（给 click 用）"""
         try:
@@ -1963,57 +1224,69 @@ class OyunforShop:
 
         return self.wait_until(check, TOPUP_BUTTON_WAIT)
 
-    def _looks_like_cart(self) -> bool:
-        if not self._page_ok():
-            return False
-        if CART_PATH_RE.search(urlparse(self.page.url).path):
-            return True
-        return bool(self.find("checkout", maxLen=40, patterns=[r"^odemeye gec\b", r"^alisverisi tamamla\b",
-                                                               r"^sepeti onayla\b"]))
-
     def _looks_like_checkout(self) -> bool:
         return any(self.find(key, maxLen=80, selector=OPTION_SELECTOR, exclude=PAYMENT_EXCLUDE)
                    for key in ("pay_balance", "pay_card", "pay_binance"))
 
+    def cart_button_mode(self) -> Optional[str]:
+        """购物车页「Sipariş Özeti」里的按钮：order = Alışverişi Tamamla（余额够）/ topup = Ödeme Yap（余额不够）"""
+        if self._visible_marked(OYUNFOR_ORDER_BUTTON):
+            return "order"
+        if self._visible_marked(OYUNFOR_TOPUP_BUTTON):
+            return "topup"
+        return None
+
+    def open_topup(self) -> float:
+        """
+        从购物车点网站自己的「Ödeme Yap」进补差额付款页（/profil/odemeyap/<TL>/<kuruş>，差额由网站算），
+        返回要付的金额。这一步不下单、不付款。
+        """
+        match = TOPUP_PATH_RE.search(self.page.url or "")
+        if not match:
+            if not CART_PATH_RE.search(urlparse(self.page.url or "").path):
+                self.goto(self.overrides.get("cart_url") or OYUNFOR_CART_PATH, "购物车")
+            button = self.wait_until(lambda: self._visible_marked(OYUNFOR_TOPUP_BUTTON), 10)
+            if not button:
+                if self._visible_marked(OYUNFOR_ORDER_BUTTON):
+                    raise FlowError("failed", "购物车按钮变成了「Alışverişi Tamamla」（余额已经够付），已停止，请重新购买")
+                self.snap("no-topup-button")
+                raise FlowError("failed", "购物车上没有找到「Ödeme Yap」按钮。" + self.page_summary())
+            self.snap("cart")
+            if not self.click(button, what=f"去补差额付款页（{button.get('text')}）"):
+                raise FlowError("failed", f"点击「{button.get('text')}」失败。" + self.page_summary())
+            try:
+                self.page.wait_for_url(TOPUP_PATH_RE, timeout=15000)
+            except Exception:  # noqa
+                pass
+            self.settle(8)
+            match = TOPUP_PATH_RE.search(self.page.url or "")
+            if not match:
+                self.snap("no-topup-page")
+                raise FlowError("failed", "点了「Ödeme Yap」后没有进入补差额付款页。" + self.page_summary())
+        # 付款方式方块可能晚一点才出来
+        self.wait_until(self._looks_like_checkout, TOPUP_BUTTON_WAIT)
+        return float(f"{int(match.group(1))}.{match.group(2)[:2].ljust(2, '0')}")
+
     def select_payment(self, mode: str) -> Tuple[str, Optional[Dict[str, Any]]]:
         """
-        选择付款方式。
-        :return: (选项文字, 付款按钮)。如果「付款方式」本身就是付款按钮（如「Bakiye ile Öde」按钮），
-                 不点击，作为付款按钮返回，交给后面的演练/付款逻辑处理。
+        补差额付款页上选付款方式（div.bankaGetir：Kredi Kartı / BinancePay），再选付款渠道，
+        返回 (选项文字, 「Ödeme Yap」按钮)。按钮这里不点（点了才去 PayTR / 币安）。
         """
-        key = {"balance": "pay_balance", "card": "pay_card", "binance": "pay_binance"}.get(mode, "pay_balance")
+        key = {"card": "pay_card", "binance": "pay_binance"}.get(mode, "pay_card")
         what = PAY_MODE_TEXT.get(mode, mode)
-        order_button = self.balance_order_button
-        if order_button:
-            # Oyunfor 余额够付：购物车上的「Alışverişi Tamamla」就是付款按钮，网站不会再给其他付款方式。
-            # 设置的是银行卡 / 币安也直接用余额下单（不刷卡、不用币安）
-            if mode != "balance":
-                self.note(f"账户余额够付这一单：直接用余额下单，不用{what}")
-            return f"余额（{order_button.get('text')}）", order_button
-        topup = bool(TOPUP_PATH_RE.search(self.page.url or ""))
-        if topup and mode == "balance":
-            raise FlowError("insufficient", "余额不够：Oyunfor 购物车显示「Ödeme Yap」，需要先补差额。"
-                                            "请先充值余额，或把付款方式改成银行卡 / 币安支付")
         found = self.find(key, maxLen=80, selector=OPTION_SELECTOR, exclude=PAYMENT_EXCLUDE)
         if not found:
             self.snap("payment-options")
-            raise FlowError("failed", f"结算页没有找到「{what}」选项。" + self.page_summary())
+            raise FlowError("failed", f"补差额付款页没有找到「{what}」选项。" + self.page_summary())
         text = found.get("text") or ""
-        if found.get("tag") in ("button", "input", "a") and re.search(
-                r"(\bode\b|odeme yap|satin al|tamamla|onayla|\bpay\b|complete)", text):
-            self.note(f"「{text}」本身就是付款按钮")
-            return text, found
         self.click(found, what=f"{what}（{text}）")
-        self.pause(0.8, 1.6)
+        self.pause(0.5, 1.0)
         self.settle(5)
-        if topup:
-            # 补差额页：选付款渠道，拿到「Ödeme Yap」（点它才会去 PayTR / 币安，这里不点）
-            button = self._topup_send_button()
-            if not button:
-                self.snap("payment-options")
-                raise FlowError("failed", f"选了「{text}」以后没有出现「Ödeme Yap」按钮。" + self.page_summary())
-            return text, button
-        return text, None
+        button = self._topup_send_button()
+        if not button:
+            self.snap("payment-options")
+            raise FlowError("failed", f"选了「{text}」以后没有出现「Ödeme Yap」按钮。" + self.page_summary())
+        return text, button
 
     def tick_agreements(self) -> int:
         """勾选「已阅读并同意销售协议」等必选复选框"""
@@ -2877,230 +2150,6 @@ class OyunforShop:
         if re.search(r"(404|bulunamadi|not found|hata)", title):
             return False
         return not self.cf_error_code()
-
-
-# ---------------------------------------------------------------- 整体流程
-def warm_up(shop: OyunforShop, clear_cart: bool = True) -> Optional[Dict[str, Any]]:
-    """
-    预热：打开购物车页、确认已登录、读余额、清空购物车（不需要用户输入的部分）。
-    成功返回 {"balance": ...}，交给 run_purchase(prepared=...)；没登录等情况返回 None（正式购买时再处理）
-    """
-    shop.goto(shop.overrides.get("cart_url") or OYUNFOR_CART_PATH, "购物车")
-    if shop.is_logged_in() is False:
-        shop.note("预热：页面显示未登录，留给正式购买时处理")
-        return None
-    balance = shop.read_balance()
-    if clear_cart:
-        shop.clear_cart()
-    shop.note("预热完成：浏览器、登录、购物车都准备好了")
-    return {"balance": balance, "at": time.time()}
-
-
-def _check_product_limits(product: Product, quantity: int, request: PurchaseRequest, balance: Optional[float]):
-    if product.in_stock is False:
-        raise FlowError("out_of_stock", "商品缺货")
-    if product.price is not None and request.max_total and product.price * quantity > request.max_total + 0.01:
-        raise FlowError("limit", f"商品价格 {product.price:.2f} TL × {quantity} 超过单笔上限 {request.max_total:.2f} TL")
-    if (request.pay_mode == "balance" and balance is not None and product.price is not None
-            and balance + 0.01 < product.price * quantity):
-        raise FlowError("insufficient", f"余额 {balance:.2f} TL 不足以支付 {product.price * quantity:.2f} TL")
-
-
-def run_purchase(shop: OyunforShop, request: PurchaseRequest, interaction: Interaction,
-                 login: Optional[Tuple[str, str]] = None, clear_cart: bool = True,
-                 prepared: Optional[Dict[str, Any]] = None) -> PurchaseResult:
-    """
-    执行一次购买（或演练）
-    :param prepared: warm_up() 的结果：浏览器已经在购物车页、登录过、购物车已清空，跳过这几步
-    """
-    result = PurchaseResult(status="failed", message="")
-    paid = False
-    try:
-        if prepared is not None and not CART_PATH_RE.search(urlparse(shop.page.url or "").path):
-            prepared = None
-        if prepared is not None:
-            shop.note(f"用预热好的浏览器（{time.time() - prepared.get('at', time.time()):.0f} 秒前已打开购物车并清空）")
-        # 要清空购物车时直接从购物车页开始（页头一样能看登录状态和余额），省掉打开首页这一步
-        elif clear_cart:
-            shop.goto(shop.overrides.get("cart_url") or OYUNFOR_CART_PATH, "购物车")
-        else:
-            shop.goto("/", "首页")
-        logged = True if prepared is not None else shop.is_logged_in()
-        shop.snap("home")
-        if logged is False:
-            if login and login[0] and login[1]:
-                shop.note("未登录，尝试用账号密码登录")
-                ok, reason = shop.login(login[0], login[1], interaction=interaction)
-                if not ok:
-                    raise FlowError("login_required", reason)
-                shop.note(reason)
-            elif logged is False:
-                raise FlowError("login_required", "Cookie 已失效（页面显示未登录），请重新复制 Cookie")
-        elif logged is None:
-            shop.note("无法确认登录状态，继续")
-        result.balance = prepared.get("balance") if prepared is not None else shop.read_balance()
-        if result.balance is not None:
-            shop.note(f"账户余额：{result.balance:.2f} TL")
-        if clear_cart and prepared is None:
-            shop.clear_cart()
-
-        quantity = max(1, int(request.quantity or 1))
-        in_cart = False
-        product = None
-        item = request.quick_item
-        if item and not request.product_url and clear_cart:
-            # 快速下单：用保存的商品编号直接加入购物车，不打开商品列表页；对不上就退回老办法
-            product = Product(url=CATEGORY_PATH, title=str(item.get("title") or ""), face_value=request.amount,
-                              price=item.get("price") if isinstance(item.get("price"), (int, float)) else None)
-            _check_product_limits(product, quantity, request, result.balance)
-            in_cart = shop.quick_add(item, quantity)
-            if not in_cart:
-                product = None
-        if product is None:
-            product = shop.resolve_product(request.amount, request.product_url, request.pick_amount)
-            shop.snap("product")
-            _check_product_limits(product, quantity, request, result.balance)
-        result.product = product
-
-        shop.start_checkout(quantity, dry_run=request.dry_run, in_cart=in_cart)
-        option, option_button = shop.select_payment(request.pay_mode)
-        shop.note(f"付款方式：{option}")
-        shop.tick_agreements()
-
-        # 进了 Oyunfor 补差额页时，页面上的「Ödenecek Tutar」只是差额，校验用购物车总额
-        total = shop.cart_total if shop.cart_total is not None else shop.read_total()
-        result.total = total
-        if total is not None:
-            shop.note(f"结算页应付金额：{total:.2f} TL")
-            if request.max_total and total > request.max_total + 0.01:
-                raise FlowError("limit", f"应付 {total:.2f} TL 超过单笔上限 {request.max_total:.2f} TL")
-            if product.price is not None and total > product.price * quantity * 1.15 + 5:
-                raise FlowError("failed", f"应付 {total:.2f} TL 明显高于商品价格 × 数量，购物车里可能有其他商品，已停止")
-            if product.price is not None and total < product.price * quantity * 0.9 - 1:
-                raise FlowError("failed", f"应付 {total:.2f} TL 明显低于商品价格 × 数量，购物车里的数量可能不对，已停止")
-        else:
-            shop.note("没有识别出结算页的应付金额")
-            if request.max_total and product.price is None:
-                raise FlowError("failed", "商品价格和应付金额都没有识别出来，无法校验单笔上限，已停止。"
-                                          "可在「选择器覆盖」里填写 price 或 total")
-
-        # 余额够付时网站只给「用余额下单」：后面按余额支付走（不进银行卡 / 币安页面）
-        pay_mode = "balance" if shop.balance_order_button else request.pay_mode
-        result.paid_by = pay_mode
-        pay_frame, pay_button = None, None
-        if pay_mode == "card":
-            last4 = request.card.saved_last4
-            if not shop.card_form_visible() and not shop.saved_card_option(last4)[1]:
-                # 结算页上没有卡表单：先进入支付网关。此时还没提交任何卡信息，不会扣款。
-                frame, button = (shop.page.main_frame, option_button) if option_button else shop.find_pay_button()
-                if not button:
-                    shop.snap("no-pay-button")
-                    raise FlowError("failed", "结算页没有找到进入支付的按钮")
-                shop.snap("before-gateway")
-                shop.click(button, frame=frame, what=f"进入支付页（{button.get('text')}）")
-                shop.settle(15)
-                # Oyunfor 补差额页的「Ödeme Yap」在新标签页打开 PayTR，标签页可能稍后才出现；PayTR 页面自己还要
-                # 几秒才把已保存的卡画出来（实测约 9 秒），有时还要先验证手机号。这一步还没付款。
-                if not shop.wait_gateway(
-                        interaction,
-                        lambda: shop.card_form_visible() or bool(shop.saved_card_option(last4)[1]),
-                        GATEWAY_WAIT, request.verify_timeout):
-                    shop.note(f"等了 {GATEWAY_WAIT * shop.wait_scale:.0f} 秒，支付页上还没有出现银行卡表单或已保存的卡")
-                shop.tick_agreements()
-            shop.snap("gateway")
-            if not shop.card_form_visible() and not shop.saved_card_option(last4)[1]:
-                raise FlowError("failed", "没有找到银行卡表单或已保存的卡")
-            if request.dry_run:
-                raise FlowError("dry_run", "演练模式：已到达银行卡页面，未填写卡信息、未付款")
-            how = shop.fill_card(request.card)
-            shop.note("使用已保存的卡" if how == "saved" else "卡信息已填写")
-            shop.tick_agreements()
-            pay_frame, pay_button = shop.find_pay_button(prefer=shop.card_frame)
-        elif option_button:
-            pay_frame, pay_button = shop.page.main_frame, option_button
-        else:
-            pay_frame, pay_button = shop.find_pay_button()
-
-        if not pay_button:
-            shop.snap("no-pay-button")
-            raise FlowError("failed", "没有找到最终的付款按钮")
-        shop.note(f"找到付款按钮：{pay_button.get('text')}")
-        if request.dry_run:
-            shop.snap("dry-run")
-            via = "（余额够付，会直接用余额下单）" if pay_mode != request.pay_mode else ""
-            raise FlowError("dry_run", f"演练模式：已到达付款前一步（付款按钮「{pay_button.get('text')}」）{via}，未付款")
-        if pay_mode != "card":
-            shop.snap("before-pay")
-        paid = True
-        early_codes: List[str] = []
-        early_url = ""
-        binance = pay_mode == "binance"
-        if binance:
-            outcome, detail, early_codes, early_url, user_paid = shop.submit_and_wait_binance(
-                pay_frame, pay_button, interaction, request.pay_timeout, request.known_codes, quantity)
-            result.verification = "binance"
-        else:
-            outcome, detail, verification = shop.submit_and_wait(pay_frame, pay_button, interaction,
-                                                                 request.verify_timeout)
-            result.verification = verification
-        if outcome == OUT_SUCCESS:
-            shop.note(f"付款成功：{detail}")
-            if early_codes:
-                codes, order_url = early_codes, early_url
-            else:
-                codes, order_url = shop.collect_codes(request.known_codes, quantity)
-            result.codes = codes
-            result.order_url = order_url
-            if codes:
-                result.status, result.message = "success", "购买成功"
-            else:
-                result.status, result.message = "paid_no_code", "付款成功，但没有自动找到兑换码，请到 Oyunfor 订单页或邮箱查看"
-        elif outcome == OUT_FAILED:
-            result.status, result.message = "failed", f"付款失败：{detail}"
-            paid = False
-        elif outcome == OUT_CANCELLED:
-            result.status = "cancelled"
-            result.message = ("已取消。不要再扫这个付款码；如果其实已经付了，兑换码会出现在 Oyunfor 订单里" if binance
-                              else "已取消（没有完成验证的交易不会扣款，如有疑问请到订单页核对）")
-            paid = False
-        elif outcome == OUT_TIMEOUT:
-            result.status = "timeout"
-            result.message = (f"{detail}。不要再扫这个付款码；如果其实已经付了，兑换码会出现在 Oyunfor 订单里" if binance
-                              else f"{detail}，已放弃这笔交易（之后不要再在银行 App 里确认它）")
-            paid = False
-        else:
-            result.status, result.message = "unknown", f"{detail}，结果未知，请到 Oyunfor 订单页核对，不要重复购买"
-    except FlowError as err:
-        result.status = err.status
-        result.message = err.message
-        paid = paid or err.paid
-        if paid and err.status not in ("success", "paid_no_code", "unknown"):
-            # 已经点过付款：之后任何中断都不能说成「失败 / 稍后再试」，否则可能重复购买
-            result.status = "unknown"
-            result.message = f"付款后中断：{err.message}。结果未知，请到 Oyunfor 订单页核对，不要重复购买"
-        if err.status not in ("dry_run",):
-            shop.snap(f"stop-{err.status}")
-    except Exception as err:  # noqa
-        result.status = "unknown" if paid else "error"
-        result.message = (f"付款后出现异常：{type(err).__name__}: {str(err)[:160]}，请到订单页核对，不要重复购买" if paid
-                          else f"{type(err).__name__}: {str(err)[:200]}")
-        shop.snap("exception")
-    result.paid = paid and result.status in ("success", "paid_no_code", "unknown")
-    result.steps = list(shop.recorder.steps)
-    return result
-
-
-def check_account(shop: OyunforShop, login: Optional[Tuple[str, str]] = None,
-                  interaction: Optional[Interaction] = None) -> Dict[str, Any]:
-    """只检查登录状态和余额"""
-    shop.goto("/", "首页")
-    logged = shop.is_logged_in()
-    message = ""
-    if logged is False and login and login[0] and login[1]:
-        ok, message = shop.login(login[0], login[1], interaction=interaction)
-        logged = True if ok else logged
-    shop.snap("account")
-    return {"logged_in": logged, "balance": shop.read_balance() if logged is not False else None, "message": message}
 
 
 def load_overrides(raw: Optional[str]) -> Tuple[Dict[str, Any], str]:

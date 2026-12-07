@@ -192,6 +192,7 @@ def test_card_purchase_with_secure_card(host):
 
     client, instance = host
     Site.reset()
+    Site.set(balance="0")
     instance.del_data("known_fp")
     assert client.put(f"/api/v1/plugin/{PID}", json=make_config(pay_mode="card")).json()["success"]
     start = len(instance.messages)
@@ -209,6 +210,7 @@ def test_card_purchase_with_secure_card(host):
 def test_card_purchase_with_code_from_api_and_button(host):
     client, instance = host
     Site.reset()
+    Site.set(balance="0")
     from app.core.config import settings
     from app.core.event import eventmanager
     from app.schemas.types import EventType
@@ -228,7 +230,7 @@ def test_card_purchase_with_code_from_api_and_button(host):
 
     # 按钮回调经由宿主事件总线送达
     Site.reset()
-    Site.set(acs_mode="app")
+    Site.set(acs_mode="app", balance="0")
     start = len(instance.messages)
     ok, _ = instance.start_purchase()
     assert ok
@@ -243,6 +245,7 @@ def test_binance_qr_endpoint_is_anonymous_with_token(host):
     """MoviePilot 取二维码图片时不带登录信息：接口要匿名可用，但必须带对一次性令牌"""
     client, instance = host
     Site.reset()
+    Site.set(balance="0")
     assert client.put(f"/api/v1/plugin/{PID}", json=make_config(pay_mode="binance")).json()["success"]
     instance.del_data("known_fp")
     start = len(instance.messages)

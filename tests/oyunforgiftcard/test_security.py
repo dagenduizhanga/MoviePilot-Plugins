@@ -160,6 +160,7 @@ def _needles():
 
 def test_no_plaintext_anywhere_after_full_card_purchase(oyun, site):
     """真实流程跑一遍（填卡 → 3DS 验证码 → 取码），然后逐字节扫描整个配置目录"""
+    site.set(balance="0")
     oyun.init_plugin(make_config(pay_mode="card"))
     set_secrets(oyun, **SECRETS)
     ok, message = oyun.start_purchase()

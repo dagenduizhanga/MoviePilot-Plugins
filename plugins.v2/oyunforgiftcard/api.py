@@ -1,0 +1,696 @@
+"""
+Oyunfor 网站接口：和网站自己页面上的脚本发的请求一模一样（从 oyunfor.com 的 custom.js / orders.js / 购物车页脚本确认）。
+
+    GET  /sepetim                     购物车页：csrf_token、商品行、总额、余额（userPrice）、下单按钮状态
+    GET  <分类页>                      每张卡片的 .addToCart[data-id][data-type][data-price][data-name]
+    POST /basket/addBasket            productID / productType / secenekler / counts / tutar / optionsc / sideProductId
+                                      成功返回购物车商品列表；失败返回 {msg} 或 {limitmsg}
+    POST /basket/updateBasket         productID(=编号-类型) / productType / type=3 / adet / csrf
+                                      返回 {odemeYap, adet, msg(总额), csrf_token}；限购返回 {limitmsg, maxquantity}
+    POST /basket/removeBasketProduct  productID(=编号-类型) / productType → {status, msg}
+    POST /orders/siparisTamamla       csrf → {status: 1 成功 / 0 失败, msg, csrf_token}；令牌不对返回 {tokenref}
+    GET  /profil/aldiklarim           已购商品（兑换码）
+
+网站每次请求都会换新的 csrf_token，这里每次都用最新的。
+两种发请求的方式，接口完全一样：
+  - HttpTransport：直接发 HTTP（优先 curl_cffi 模拟 Chrome），不用启动浏览器，几秒完成；
+  - PageTransport：在已经打开的浏览器页面里用 fetch 发（遇到 Cloudflare 质询、需要登录、银行卡付款时用）。
+
+本模块不依赖 MoviePilot，便于单独测试。
+"""
+import json
+import re
+import time
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import urlencode, urljoin, urlparse
+
+from .shop import (APPLE_CODE_GROUPED_RE, APPLE_CODE_RE, CATEGORY_PATH, OYUNFOR_CART_PATH, OYUNFOR_ORDERS_PATH,
+                   extract_codes, fold, parse_number)
+
+# 没有记录到浏览器 UA 时用的 UA（requests 后备时用；curl_cffi 用它自己模拟的 Chrome UA）
+DEFAULT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/140.0.0.0 Safari/537.36")
+LOGIN_PATH_RE = re.compile(r"/(giris|login|uye-girisi)(/|$|\?)", re.I)
+# 「100 - 2000 TL App Store Card」这种自定义金额卡
+RANGE_NAME_RE = re.compile(r"(\d{2,6})\s*(?:-|–|~)\s*(\d{2,6})\s*(?:tl|try|₺)", re.I)
+FACE_NAME_RE = re.compile(r"^\s*(\d{2,5})\s*(?:tl|try|₺)\b", re.I)
+CHALLENGE_MARKERS = ("_cf_chl_opt", "challenge-platform", "cf-challenge", "<title>just a moment",
+                     "<title>bir dakika", "cf_chl_")
+
+
+def cookie_domain(host: str) -> str:
+    """Cookie 的域：普通域名取主域（.oyunfor.com），IP / localhost 就用它本身"""
+    host = host or ""
+    if not host or "." not in host or host.replace(".", "").isdigit():
+        return host
+    return "." + ".".join(host.split(".")[-2:])
+
+
+# ---------------------------------------------------------------- 错误
+class SiteError(Exception):
+    """网站拒绝了这次操作（message 是网站给的原话或说明）"""
+
+    def __init__(self, message: str, kind: str = "failed"):
+        super().__init__(message)
+        self.message = message
+        self.kind = kind
+
+
+class ChallengeError(SiteError):
+    """被 Cloudflare 质询拦住了（直连时会出现，改用浏览器）"""
+
+    def __init__(self, message: str = "被 Cloudflare 质询拦截"):
+        super().__init__(message, "blocked")
+
+
+class TransportError(SiteError):
+    """网络错误：请求可能没发出去，也可能发出去了没收到回应"""
+
+    def __init__(self, message: str):
+        super().__init__(message, "network")
+
+
+class SiteDownError(TransportError):
+    """网站一直返回 5xx（Cloudflare 520 之类，源服务器出错）"""
+
+
+# ---------------------------------------------------------------- 数据
+@dataclass
+class Reply:
+    status: int
+    url: str
+    text: str
+    headers: Dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class CartItem:
+    key: str                # 购物车里的编号：「商品编号-类型」，如 11811-1
+    product_id: str
+    product_type: str
+    name: str = ""
+    price: Optional[float] = None   # 单价
+    qty: int = 1
+
+
+@dataclass
+class Cart:
+    logged_in: Optional[bool] = None
+    csrf: str = ""
+    items: List[CartItem] = field(default_factory=list)
+    total: Optional[float] = None       # 商品总额（.genelToplam）
+    pay_total: Optional[float] = None   # 有优惠时的应付（.indirimgenelToplam），没有时同 total
+    balance: Optional[float] = None     # 账户余额（页面脚本里的 userPrice）
+    # 下单按钮：order = 「Alışverişi Tamamla」(.siparisTamamla，余额够，点了直接用余额下单)
+    #          topup = 「Ödeme Yap」(.alisVerisiTamamlaOdemeYap，余额不够，先去补差额)
+    #          guest = 没登录（redirectByValidate）
+    mode: Optional[str] = None
+    stock_problem: bool = False         # 购物车里有缺货商品（.stokUyariVer）
+    needs_input: bool = False           # 有必须填写的项目（.giftInput）
+    url: str = ""
+
+    def find(self, product_id: str) -> Optional[CartItem]:
+        for item in self.items:
+            if item.product_id == str(product_id):
+                return item
+        return None
+
+    @property
+    def due(self) -> Optional[float]:
+        return self.pay_total if self.pay_total is not None else self.total
+
+    def topup_amount(self) -> Optional[float]:
+        """余额不够时要补的差额（和网站脚本的算法一样：应付 - 余额）"""
+        if self.due is None or self.balance is None:
+            return None
+        return round(max(0.0, self.due - self.balance), 2)
+
+    def describe(self) -> str:
+        parts = [f"{item.name or item.key} × {item.qty}" for item in self.items] or ["（空）"]
+        text = "；".join(parts)
+        if self.total is not None:
+            text += f"；总额 {self.total:.2f} TL"
+        if self.balance is not None:
+            text += f"；余额 {self.balance:.2f} TL"
+        return text
+
+
+@dataclass
+class OrderReply:
+    status: Optional[int]
+    message: str = ""
+    token_error: bool = False
+    raw: Any = None
+
+
+# ---------------------------------------------------------------- HTML 解析
+class _Collector(HTMLParser):
+    """
+    收集解析购物车 / 分类页需要的元素（按属性解析，不怕属性值里带 > 之类的字符）。
+    只读起始标签的属性；class 命中 capture 的元素顺带收集里面的文字。
+    """
+
+    def __init__(self, capture: Iterable[str] = ()):
+        super().__init__(convert_charrefs=True)
+        self.tags: List[Tuple[str, Dict[str, str]]] = []
+        self.capture = set(capture)
+        self.captured: Dict[str, List[str]] = {}
+        self._open: List[Tuple[str, str, List[str]]] = []
+        self.text_parts: List[str] = []
+        self._skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        data = {k.lower(): (v if v is not None else "") for k, v in attrs}
+        self.tags.append((tag, data))
+        if tag in ("script", "style", "noscript", "template"):
+            self._skip += 1
+        classes = set((data.get("class") or "").split())
+        for name in self.capture & classes:
+            self._open.append((tag, name, []))
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "noscript", "template") and self._skip:
+            self._skip -= 1
+        if self._open and self._open[-1][0] == tag:
+            _, name, parts = self._open.pop()
+            self.captured.setdefault(name, []).append(" ".join(parts).strip())
+        if tag in ("div", "p", "li", "tr", "br", "h1", "h2", "h3", "h4", "td", "span"):
+            self.text_parts.append("\n" if tag != "span" else " ")
+
+    def handle_data(self, data):
+        if self._skip:
+            return
+        self.text_parts.append(data)
+        for _, _, parts in self._open:
+            parts.append(data)
+
+    def text(self) -> str:
+        raw = "".join(self.text_parts)
+        lines = [re.sub(r"[ \t\r\f\v]+", " ", line).strip() for line in raw.split("\n")]
+        return "\n".join(line for line in lines if line)
+
+
+def _classes(attrs: Dict[str, str]) -> set:
+    return set((attrs.get("class") or "").split())
+
+
+def _money(text: Optional[str]) -> Optional[float]:
+    match = re.search(r"\d[\d.,]*", text or "")
+    return parse_number(match.group(0)) if match else None
+
+
+def _attr(attrs: Dict[str, str], *names: str) -> str:
+    for name in names:
+        value = attrs.get(name.lower())
+        if value:
+            return value.strip()
+    return ""
+
+
+def html_to_text(html: str) -> str:
+    collector = _Collector()
+    try:
+        collector.feed(html or "")
+        collector.close()
+    except Exception:  # noqa
+        pass
+    return collector.text()
+
+
+def is_challenge(status: int, text: str, headers: Optional[Dict[str, str]] = None) -> bool:
+    if (headers or {}).get("cf-mitigated", "").lower() == "challenge":
+        return True
+    if status in (403, 429, 503):
+        low = (text or "")[:6000].lower()
+        return any(marker in low for marker in CHALLENGE_MARKERS)
+    return False
+
+
+def parse_cart_html(html: str, url: str = "") -> Cart:
+    """解析购物车页（/sepetim）"""
+    cart = Cart(url=url)
+    source = html or ""
+    collector = _Collector(capture=("genelToplam", "indirimgenelToplam"))
+    try:
+        collector.feed(source)
+        collector.close()
+    except Exception:  # noqa
+        pass
+    rows: Dict[str, CartItem] = {}
+    mini: Dict[str, CartItem] = {}
+    qty: Dict[str, int] = {}
+    prices: Dict[str, float] = {}
+    button_classes: Optional[set] = None
+    button_onclick = ""
+    in_real_div = False
+    for tag, attrs in collector.tags:
+        classes = _classes(attrs)
+        if tag == "meta" and attrs.get("name") == "csrf_token":
+            cart.csrf = attrs.get("content") or ""
+        key = _attr(attrs, "data-productid")
+        if key and "sepettenCikar" in classes and tag != "i":
+            ptype = _attr(attrs, "data-producttype") or (key.split("-")[1] if "-" in key else "1")
+            item = CartItem(key=key, product_id=key.split("-")[0], product_type=ptype,
+                            name=_attr(attrs, "data-productname"),
+                            price=parse_number(_attr(attrs, "data-productprice")) if _attr(attrs, "data-productprice") else None)
+            (rows if "removeBasket" in classes else mini).setdefault(key, item)
+        if key and tag == "input" and ("adetonChange" in classes or "adetonChange2" in classes or "qty" in classes):
+            try:
+                qty[key] = int(re.sub(r"\D", "", attrs.get("value") or "") or 0)
+            except ValueError:
+                pass
+        if "dfiyat" in classes and attrs.get("data-id"):
+            value = parse_number(attrs.get("data-fiyat") or "")
+            if value is not None:
+                prices[attrs["data-id"]] = value
+        if "alisverisTamamlaRealDiv" in classes:
+            in_real_div = True
+            continue
+        if in_real_div and tag == "button" and button_classes is None:
+            button_classes = classes
+            button_onclick = attrs.get("onclick") or ""
+            in_real_div = False
+        if "stokUyariVer" in classes:
+            cart.stock_problem = True
+        if "giftInput" in classes:
+            cart.needs_input = True
+    items = rows or mini
+    for key, item in items.items():
+        if key in qty and qty[key] > 0:
+            item.qty = qty[key]
+        if item.price is None and key in prices:
+            item.price = prices[key]
+        cart.items.append(item)
+    totals = [value for value in (_money(t) for t in collector.captured.get("genelToplam", [])) if value is not None]
+    if totals:
+        cart.total = totals[0]
+    discounted = [value for value in (_money(t) for t in collector.captured.get("indirimgenelToplam", []))
+                  if value is not None]
+    cart.pay_total = discounted[0] if discounted else cart.total
+    # 余额：购物车页脚本里的 var userPrice = parseFloat("1650.00")（没登录时是空串）
+    match = re.search(r"var\s+userPrice\s*=\s*parseFloat\(\s*[\"']([\d.,]*)[\"']\s*\)", source)
+    if match and match.group(1):
+        cart.balance = parse_number(match.group(1))
+    if button_classes is not None:
+        if "siparisTamamla" in button_classes:
+            cart.mode = "order"
+        elif "alisVerisiTamamlaOdemeYap" in button_classes or "odmbttn" in button_classes:
+            cart.mode = "topup"
+        elif "redirectByValidate" in button_onclick:
+            cart.mode = "guest"
+    # 登录状态：下单按钮最可靠；其次看页头的「Çıkış」/「Giriş Yap」链接
+    hrefs = [attrs.get("href") or "" for tag, attrs in collector.tags if tag == "a"]
+    if cart.mode in ("order", "topup"):
+        cart.logged_in = True
+    elif any(re.search(r"/(cikis|logout)(/|$|\?)", href, re.I) for href in hrefs):
+        cart.logged_in = True
+    elif cart.mode == "guest" or any(re.search(r"/giris/?$", href, re.I) for href in hrefs):
+        cart.logged_in = False
+    if cart.balance is None and cart.logged_in:
+        cart.balance = _balance_from_text(collector.text())
+    return cart
+
+
+def _balance_from_text(text: str) -> Optional[float]:
+    lines = (text or "").splitlines()
+    for i, line in enumerate(lines):
+        low = fold(line)
+        if re.search(r"\bbakiye", low):
+            for candidate in (line, lines[i + 1] if i + 1 < len(lines) else ""):
+                match = re.search(r"(\d[\d.,]*)\s*(?:tl|₺|try)\b", candidate, re.I)
+                if match:
+                    return parse_number(match.group(1))
+    return None
+
+
+def parse_catalog_html(html: str) -> List[Dict[str, Any]]:
+    """分类页 / 商品页上的「SEPETE EKLE」：[{id, type, price, name, options}]（按编号去重）"""
+    collector = _Collector()
+    try:
+        collector.feed(html or "")
+        collector.close()
+    except Exception:  # noqa
+        pass
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for tag, attrs in collector.tags:
+        if "addToCart" not in _classes(attrs):
+            continue
+        pid = _attr(attrs, "data-id")
+        if not pid or not pid.isdigit() or pid in seen:
+            continue
+        seen.add(pid)
+        out.append({"id": pid, "type": _attr(attrs, "data-type") or "1", "price": _attr(attrs, "data-price"),
+                    "name": _attr(attrs, "data-name"), "options": _attr(attrs, "data-options") or "[]"})
+    return out
+
+
+def find_custom_item(items: Iterable[Dict[str, Any]], amount: int) -> Optional[Dict[str, Any]]:
+    """「100 - 2000 TL App Store Card」这种能填金额的卡：金额在范围内就用它"""
+    for item in items or []:
+        name = str(item.get("name") or "")
+        if not re.search(r"(app ?store|itunes|apple)", fold(name)):
+            continue
+        match = RANGE_NAME_RE.search(name)
+        if match and int(match.group(1)) <= amount <= int(match.group(2)):
+            return {"id": str(item["id"]), "type": str(item.get("type") or "1"), "price": float(amount),
+                    "title": f"{amount} TL（{name}）", "tutar": f"{amount}.0", "custom": True}
+    return None
+
+
+def page_codes(html: str, custom: Optional[str] = None) -> List[str]:
+    """页面上的兑换码：可见文字 + 输入框里的值（不扫脚本，免得把脚本里的随机串当成兑换码）"""
+    text = html_to_text(html)
+    values = re.findall(r"<input\b[^>]*\bvalue=[\"']([^\"']{8,80})[\"']", html or "", re.I)
+    return extract_codes(text + "\n" + "\n".join(values), custom)
+
+
+def sanitize_page(html: str) -> str:
+    """存诊断文件前去掉兑换码、像卡号的长数字和输入框里的值"""
+    text = re.sub(r'(<input\b[^>]*?\bvalue=")([^"]*)(")', r"\1***\3", html or "", flags=re.I)
+    text = re.sub(r"(<input\b[^>]*?\bvalue=')([^']*)(')", r"\1***\3", text, flags=re.I)
+    text = APPLE_CODE_RE.sub("[code]", text)
+    text = APPLE_CODE_GROUPED_RE.sub("[code]", text)
+    return re.sub(r"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)", "[redacted]", text)
+
+
+# ---------------------------------------------------------------- 发请求的两种方式
+class HttpTransport:
+    """直接发 HTTP。优先 curl_cffi（TLS 指纹和 Chrome 一样，不容易被 Cloudflare 拦），没有就用 requests"""
+
+    name = "直连"
+
+    def __init__(self, base_url: str, cookies: Iterable[Dict[str, Any]] = (), user_agent: str = "",
+                 proxy: Optional[str] = None, timeout: float = 25.0):
+        self.base_url = base_url.rstrip("/")
+        self.host = urlparse(self.base_url).hostname or ""
+        self.timeout = timeout
+        self.engine = "requests"
+        session = None
+        try:
+            from curl_cffi import requests as curl_requests  # type: ignore
+            session = curl_requests.Session(impersonate="chrome")
+            self.engine = "curl_cffi"
+        except Exception:  # noqa
+            import requests  # type: ignore
+            session = requests.Session()
+        self.session = session
+        headers = {"Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7"}
+        if user_agent or self.engine == "requests":
+            headers["User-Agent"] = user_agent or DEFAULT_UA
+        self.session.headers.update(headers)
+        if proxy:
+            self.session.proxies = {"http": proxy, "https": proxy}
+        for cookie in cookies or []:
+            name, value = cookie.get("name"), cookie.get("value")
+            if not name or value is None:
+                continue
+            domain = cookie.get("domain") or cookie_domain(self.host)
+            try:
+                self.session.cookies.set(name, value, domain=domain, path=cookie.get("path") or "/")
+            except Exception:  # noqa
+                self.session.cookies.set(name, value)
+
+    def request(self, method: str, path: str, data: Optional[Dict[str, Any]] = None) -> Reply:
+        url = path if path.startswith("http") else urljoin(self.base_url + "/", path.lstrip("/"))
+        headers = {}
+        if method == "POST":
+            headers.update({"X-Requested-With": "XMLHttpRequest", "Origin": self.base_url,
+                            "Referer": self.base_url + OYUNFOR_CART_PATH,
+                            "Accept": "application/json, text/javascript, */*; q=0.01",
+                            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"})
+        else:
+            headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        try:
+            if method == "POST":
+                resp = self.session.post(url, data=urlencode(data or {}), headers=headers, timeout=self.timeout,
+                                         allow_redirects=True)
+            else:
+                resp = self.session.get(url, headers=headers, timeout=self.timeout, allow_redirects=True)
+        except Exception as err:  # noqa
+            raise TransportError(f"{type(err).__name__}: {str(err)[:160]}")
+        return Reply(status=int(resp.status_code), url=str(resp.url), text=resp.text or "",
+                     headers={k.lower(): v for k, v in resp.headers.items()})
+
+    def export_cookies(self) -> List[Dict[str, Any]]:
+        out = []
+        jar = getattr(self.session.cookies, "jar", self.session.cookies)
+        try:
+            for cookie in jar:
+                out.append({"name": cookie.name, "value": cookie.value,
+                            "domain": cookie.domain or cookie_domain(self.host),
+                            "path": cookie.path or "/", "secure": bool(cookie.secure),
+                            "expires": float(cookie.expires) if cookie.expires else -1})
+        except Exception:  # noqa
+            pass
+        return out
+
+    def close(self):
+        try:
+            self.session.close()
+        except Exception:  # noqa
+            pass
+
+
+JS_FETCH = r"""
+async ([url, method, body]) => {
+    const opts = {method, credentials: 'same-origin', redirect: 'follow', headers: {}};
+    if (method === 'POST') {
+        opts.headers['X-Requested-With'] = 'XMLHttpRequest';
+        opts.headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
+        opts.body = body || '';
+    }
+    try {
+        const r = await fetch(url, opts);
+        const text = await r.text();
+        return {status: r.status, url: r.url, text, mitigated: r.headers.get('cf-mitigated') || ''};
+    } catch (e) {
+        return {status: 0, url, text: '', error: String(e).slice(0, 200)};
+    }
+}
+"""
+
+
+class PageTransport:
+    """在浏览器里用 fetch 发请求（Cookie、Cloudflare 验证都是浏览器自己的）"""
+
+    name = "浏览器"
+    engine = "browser"
+
+    def __init__(self, shop: Any):
+        self.shop = shop
+        self.base_url = shop.base_url
+        self._tab = None
+
+    def _page(self) -> Any:
+        page = self.shop.page
+        try:
+            if page is not None and not page.is_closed() and self.shop.on_site(page.url or ""):
+                return page
+        except Exception:  # noqa
+            pass
+        # 当前页面在支付网关（外站）上：另开一个 Oyunfor 的标签页发请求，不打扰支付页
+        if self._tab is None or self._tab.is_closed():
+            self._tab = self.shop.context.new_page()
+            self._tab.goto(self.base_url + OYUNFOR_CART_PATH, wait_until="domcontentloaded",
+                           timeout=self.shop.nav_timeout * 1000)
+        return self._tab
+
+    def request(self, method: str, path: str, data: Optional[Dict[str, Any]] = None) -> Reply:
+        url = path if path.startswith("http") else urljoin(self.base_url + "/", path.lstrip("/"))
+        try:
+            result = self._page().evaluate(JS_FETCH, [url, method, urlencode(data or {})])
+        except Exception as err:  # noqa
+            raise TransportError(f"{type(err).__name__}: {str(err)[:160]}")
+        if not isinstance(result, dict) or not result.get("status"):
+            raise TransportError(str((result or {}).get("error") or "浏览器里的请求失败"))
+        headers = {"cf-mitigated": result.get("mitigated") or ""}
+        return Reply(status=int(result["status"]), url=str(result.get("url") or url), text=result.get("text") or "",
+                     headers=headers)
+
+    def close(self):
+        if self._tab is not None:
+            try:
+                self._tab.close()
+            except Exception:  # noqa
+                pass
+            self._tab = None
+
+
+# ---------------------------------------------------------------- 接口
+class OyunforApi:
+    # 打开页面时网站返回 5xx（Cloudflare 520 等）：等这么久再试（秒）
+    RETRY_WAITS = (5, 15, 30)
+
+    def __init__(self, transport: Any, log: Callable[[str], None] = print, overrides: Optional[Dict[str, Any]] = None,
+                 retry_scale: float = 1.0):
+        self.transport = transport
+        self.log = log
+        self.overrides = overrides or {}
+        self.csrf = ""
+        self.retry_scale = retry_scale
+        self.sleep = time.sleep
+        # 最近一次读到的页面（出错时存进诊断记录）
+        self.pages: Dict[str, str] = {}
+
+    @property
+    def via(self) -> str:
+        engine = getattr(self.transport, "engine", "")
+        return f"{self.transport.name}（{engine}）" if engine and engine != "browser" else self.transport.name
+
+    def _path(self, key: str, default: str) -> str:
+        value = self.overrides.get(key)
+        return str(value) if isinstance(value, str) and value else default
+
+    def _send(self, method: str, path: str, data: Optional[Dict[str, Any]] = None) -> Reply:
+        waits = self.RETRY_WAITS if method == "GET" else ()
+        for attempt in range(len(waits) + 1):
+            reply = self.transport.request(method, path, data)
+            if is_challenge(reply.status, reply.text, reply.headers):
+                raise ChallengeError(f"{self.transport.name}请求 {path} 被 Cloudflare 质询拦截（HTTP {reply.status}）")
+            if reply.status < 500 or method != "GET":
+                return reply
+            if attempt < len(waits):
+                wait = waits[attempt]
+                self.log(f"打开 {path} 时 Oyunfor 网站返回错误 {reply.status}（网站暂时出错），{wait} 秒后重试")
+                self.sleep(wait * min(1.0, max(self.retry_scale, 0.02)))
+        raise SiteDownError(f"Oyunfor 网站暂时出错（错误 {reply.status}，打开 {path} 时出现），重试 {len(waits)} 次仍不行。"
+                            "这是网站那边的问题，稍后再试即可")
+
+    def _json(self, path: str, data: Dict[str, Any]) -> Any:
+        reply = self._send("POST", path, data)
+        if reply.status >= 500:
+            raise TransportError(f"网站出错（HTTP {reply.status}）")
+        if LOGIN_PATH_RE.search(urlparse(reply.url).path or ""):
+            raise SiteError("需要登录", "login_required")
+        try:
+            body = json.loads(reply.text)
+        except ValueError:
+            raise SiteError(f"网站返回的不是 JSON（HTTP {reply.status}）：{html_to_text(reply.text)[:80]}")
+        if isinstance(body, dict) and body.get("csrf_token"):
+            self.csrf = str(body["csrf_token"])
+        return body
+
+    # ------------------------------------------------------------ 读
+    def cart(self) -> Cart:
+        path = self._path("cart_url", OYUNFOR_CART_PATH)
+        reply = self._send("GET", path)
+        self.pages["cart"] = reply.text
+        if LOGIN_PATH_RE.search(urlparse(reply.url).path or ""):
+            return Cart(logged_in=False, url=reply.url)
+        cart = parse_cart_html(reply.text, reply.url)
+        if cart.csrf:
+            self.csrf = cart.csrf
+        return cart
+
+    def catalog(self, path: str = "") -> List[Dict[str, Any]]:
+        target = path or self._path("category_url", CATEGORY_PATH)
+        reply = self._send("GET", target)
+        self.pages["catalog"] = reply.text
+        if reply.status >= 400:
+            raise SiteError(f"打开商品页失败（HTTP {reply.status}）")
+        return parse_catalog_html(reply.text)
+
+    def purchased(self) -> Tuple[List[str], str]:
+        """已购商品页上的兑换码（按页面顺序）"""
+        path = self._path("orders_url", OYUNFOR_ORDERS_PATH)
+        reply = self._send("GET", path)
+        if LOGIN_PATH_RE.search(urlparse(reply.url).path or ""):
+            raise SiteError("需要登录", "login_required")
+        if reply.status >= 400:
+            raise SiteError(f"打开已购商品页失败（HTTP {reply.status}）")
+        self.pages["orders"] = reply.text
+        return page_codes(reply.text, self.overrides.get("code_regex")), reply.url
+
+    # ------------------------------------------------------------ 购物车
+    def add(self, product_id: str, product_type: str = "1", count: int = 1, tutar: str = "0") -> List[Dict[str, Any]]:
+        body = self._json("basket/addBasket", {
+            "productID": str(product_id), "productType": str(product_type or "1"), "secenekler": "",
+            "counts": str(max(1, int(count))), "tutar": str(tutar or "0"), "optionsc": "", "sideProductId": "0"})
+        if isinstance(body, dict):
+            if body.get("tokenref"):
+                raise SiteError("网站要求刷新页面（令牌过期）", "token")
+            message = str(body.get("limitmsg") or body.get("msg") or body.get("error_msg") or "").strip()
+            if message:
+                raise SiteError(message, "limit" if body.get("limitmsg") else _kind_of(message))
+            if body.get("status") in (0, "0"):
+                raise SiteError("网站没有把商品加入购物车")
+            return []
+        return [item for item in body or [] if isinstance(item, dict)]
+
+    def remove(self, key: str, product_type: str = "") -> bool:
+        ptype = product_type or (key.split("-")[1] if "-" in key else "1")
+        body = self._json("basket/removeBasketProduct", {"productID": key, "productType": ptype})
+        return isinstance(body, dict) and str(body.get("status")) == "1"
+
+    def set_quantity(self, key: str, product_type: str, quantity: int) -> Dict[str, Any]:
+        if not self.csrf:
+            self.cart()
+        body = self._json("basket/updateBasket", {"productID": key, "productType": product_type or "1", "type": "3",
+                                                  "adet": str(int(quantity)), "csrf": self.csrf})
+        if not isinstance(body, dict):
+            raise SiteError("修改数量时网站返回了看不懂的内容")
+        if body.get("tokenref"):
+            raise SiteError("网站要求刷新页面（令牌过期）", "token")
+        if body.get("limitmsg"):
+            raise SiteError(str(body["limitmsg"]), "limit")
+        if body.get("product_amount") and body.get("error_msg"):
+            raise SiteError(str(body["error_msg"]), _kind_of(str(body["error_msg"])))
+        return body
+
+    def clear(self, cart: Optional[Cart] = None) -> int:
+        cart = cart or self.cart()
+        removed = 0
+        for item in cart.items:
+            if self.remove(item.key, item.product_type):
+                removed += 1
+        return removed
+
+    # ------------------------------------------------------------ 下单
+    def place_order(self) -> OrderReply:
+        """
+        用余额下单（网站的「Alışverişi Tamamla」）。
+        网络错误（不知道网站收没收到）时抛 TransportError，由调用方去购物车核对，不能直接重试。
+        """
+        if not self.csrf:
+            self.cart()
+        body = self._json("orders/siparisTamamla", {"csrf": self.csrf})
+        if not isinstance(body, dict):
+            return OrderReply(status=None, message="网站返回了看不懂的内容", raw=body)
+        if body.get("tokenref"):
+            return OrderReply(status=None, message="令牌过期", token_error=True, raw=body)
+        try:
+            status = int(body.get("status"))
+        except (TypeError, ValueError):
+            status = None
+        return OrderReply(status=status, message=str(body.get("msg") or "").strip(), raw=body)
+
+    def close(self):
+        try:
+            self.transport.close()
+        except Exception:  # noqa
+            pass
+
+
+def _kind_of(message: str) -> str:
+    low = fold(message)
+    if re.search(r"(stok|tukendi|temin edilemiyor)", low):
+        return "out_of_stock"
+    if re.search(r"(limit|en fazla|maksimum|gunluk)", low):
+        return "limit"
+    if re.search(r"(bulunamadi|bulunmamaktadir)", low):
+        return "not_found"
+    return "failed"
+
+
+def wait_for(check: Callable[[], Any], timeout: float, interval: float = 2.0,
+             sleep: Callable[[float], None] = time.sleep) -> Any:
+    """反复调用 check() 直到返回真值或超时（返回最后一次的值）"""
+    deadline = time.time() + timeout
+    value = check()
+    while not value and time.time() < deadline:
+        sleep(interval)
+        value = check()
+    return value

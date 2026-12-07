@@ -1,7 +1,9 @@
 """
 Oyunfor App Store 礼品卡自动购买
 
-用浏览器在 oyunfor.com 购买 App Store & iTunes 礼品卡（土耳其区，TL 面额），取回兑换码后推送给你。
+在 oyunfor.com 购买 App Store & iTunes 礼品卡（土耳其区，TL 面额），取回兑换码后推送给你。
+- 2.0：购物车和余额下单直接调用网站接口（不开浏览器，几秒完成），网站拒绝时把原话告诉你；
+  只有银行卡 / 币安付款、过 Cloudflare、账号密码登录时才启动浏览器；
 - 付款方式：账户余额（默认）、币安支付（推送付款码给你）、银行卡（3D Secure 转发给你）；
 - 需要验证时推送消息，写明是「在 App 里确认」还是「回复验证码」；登录要邮箱验证码时同样转发；
 - 安全：账号、密码、Cookie、卡信息、登录状态、兑换码、运行截图全部 AES-256-GCM 加密保存，
@@ -21,6 +23,7 @@ import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import urlparse
 
 import pytz
 from apscheduler.triggers.cron import CronTrigger
@@ -33,12 +36,13 @@ from app.plugins import _PluginBase
 from app.schemas import NotificationType
 from app.schemas.types import EventType
 
+from .api import HttpTransport, cookie_domain
 from .browser import add_cookies, launch_browser, playwright_proxy
+from .flow import Session, check_account, prepare, read_catalog, run_purchase
 from .secure_page import (FIELDS, SECURITY_HEADERS, mask_value, render_error, render_form, render_result,
                           validate)
 from .shop import (BASE_URL, CATEGORY_PATH, CardInfo, Interaction, OyunforShop, PurchaseRequest, PurchaseResult,
-                   StepRecorder, check_account, load_overrides, mask_card_text, mask_code, parse_catalog, parse_cookie,
-                   run_purchase, warm_up)
+                   StepRecorder, load_overrides, mask_card_text, mask_code, parse_catalog, parse_cookie)
 from .vault import ENV_NAME, MIN_SECRET_LENGTH, Vault, VaultError, generate_secret
 
 BASE_PLUGIN_ID = "Oyunfor" + "GiftCard"
@@ -205,7 +209,7 @@ class OyunforGiftCard(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/dagenduizhanga/MoviePilot-Plugins/main/icons/oyunforgiftcard.png"
     # 插件版本
-    plugin_version = "1.2.3"
+    plugin_version = "2.0.0"
     # 插件作者
     plugin_author = "dagenduizhanga"
     # 作者主页
@@ -223,6 +227,8 @@ class OyunforGiftCard(_PluginBase):
     _pause_scale = 1.0
     _fast_mode = True
     _quick_mode = True
+    # 直连：购物车 / 余额下单直接发 HTTP 请求（关掉则全程在浏览器里发同样的请求）
+    _direct = True
     _warm: Optional[_WarmSession] = None
 
     # 配置（不含任何敏感信息）
@@ -284,6 +290,7 @@ class OyunforGiftCard(_PluginBase):
         self._clear_cart = bool(config.get("clear_cart", True))
         self._fast_mode = bool(config.get("fast_mode", True))
         self._quick_mode = bool(config.get("quick_mode", True))
+        self._direct = bool(config.get("direct", True))
         self._show_code = bool(config.get("show_code", True))
         self._selectors = config.get("selectors") or ""
         self._keep_runs = self._int(config.get("keep_runs"), 10, 1, 100)
@@ -331,7 +338,7 @@ class OyunforGiftCard(_PluginBase):
             "keepalive_cron": self._keepalive_cron,
             "use_proxy": self._use_proxy, "proxy_url": self._proxy_url, "headless": self._headless,
             "nav_timeout": self._nav_timeout, "clear_cart": self._clear_cart, "fast_mode": self._fast_mode,
-            "quick_mode": self._quick_mode,
+            "quick_mode": self._quick_mode, "direct": self._direct,
             "show_code": self._show_code,
             "selectors": self._selectors, "keep_runs": self._keep_runs, "history_days": self._history_days,
         }
@@ -347,15 +354,19 @@ class OyunforGiftCard(_PluginBase):
         return self._now().strftime("%Y-%m-%d %H:%M:%S")
 
     def _proxy(self) -> Optional[Dict[str, str]]:
+        return playwright_proxy(self._proxy_address())
+
+    def _proxy_address(self) -> Optional[str]:
+        """代理地址（http://user:pass@host:port）：留空用系统代理"""
         if not self._use_proxy:
             return None
         if self._proxy_url:
-            return playwright_proxy(self._proxy_url)
+            return self._proxy_url
         proxy = getattr(settings, "PROXY", None)
         if isinstance(proxy, dict):
-            return playwright_proxy(proxy.get("https") or proxy.get("http"))
+            return proxy.get("https") or proxy.get("http")
         if isinstance(proxy, str):
-            return playwright_proxy(proxy)
+            return proxy
         return None
 
     # ------------------------------------------------------------------ 保险箱
@@ -809,30 +820,20 @@ class OyunforGiftCard(_PluginBase):
 
     def _catalog_worker(self):
         recorder = StepRecorder(None, lambda text: logger.info(f"Oyunfor：{text}"))
-        creds: Dict[str, str] = {}
-        closer = None
+        session: Optional[Session] = None
         try:
-            creds = self.read_secrets()
-            context, closer, shop = self._open_session(recorder, creds)
-            shop.goto(CATEGORY_PATH, "礼品卡分类页")
-            logged = shop.is_logged_in()
-            shop.wait_products()
-            table = self._save_catalog(shop.read_catalog())
+            session = self._new_session(recorder, self.read_secrets())
+            table = self._save_catalog(read_catalog(session))
             if table:
                 recorder.note("商品编号已刷新：" + "、".join(f"{face} TL" for face in sorted(table)))
             else:
                 recorder.note("分类页上没读到商品编号，保留上次保存的")
-            if logged is not False:
-                self._save_state(context, keep=True)
+            self._save_state(session, keep=True)
         except Exception as err:  # noqa
-            logger.warning(f"Oyunfor：刷新商品编号失败 - {type(err).__name__}: {str(err)[:160]}")
+            logger.warning(f"Oyunfor：刷新商品编号失败 - {type(err).__name__}: {str(getattr(err, 'message', err))[:160]}")
         finally:
-            creds = {}
-            if closer:
-                try:
-                    closer()
-                except Exception:  # noqa
-                    pass
+            if session:
+                session.close()
             self._lock.release()
 
     def start_warmup(self, reply: Optional[dict]):
@@ -862,16 +863,16 @@ class OyunforGiftCard(_PluginBase):
         job = warm.job
         recorder = self._make_recorder(job)
         creds: Dict[str, str] = {}
-        context = closer = shop = None
+        session: Optional[Session] = None
         prepared = None
         try:
-            recorder.note("快速下单：你选了面额，提前启动浏览器、打开购物车")
+            recorder.note("快速下单：你选了面额，提前连上 Oyunfor、清空购物车")
             creds = self.read_secrets()
-            context, closer, shop = self._open_session(recorder, creds)
+            session = self._new_session(recorder, creds)
             if not warm.cancel.is_set():
-                prepared = warm_up(shop, clear_cart=self._clear_cart)
+                prepared = prepare(session, clear_cart=self._clear_cart, open_browser=self._pay_mode != "balance")
         except Exception as err:  # noqa
-            recorder.note(f"预热没成功（不影响购买，购买时会重新打开）：{type(err).__name__}: {str(err)[:120]}")
+            recorder.note(f"预热没成功（不影响购买，购买时会重新连接）：{type(err).__name__}: {str(err)[:120]}")
             prepared = None
         request = None
         deadline = time.time() + WARM_TTL
@@ -888,21 +889,17 @@ class OyunforGiftCard(_PluginBase):
                 else:
                     warm.state = "closed"
         if request is None:
-            if closer:
-                try:
-                    closer()
-                except Exception:  # noqa
-                    pass
+            if session:
+                session.close()
             creds = {}
             self._warm = None
             shutil.rmtree(self.get_data_path() / "runs" / job.id, ignore_errors=True)
-            logger.info("Oyunfor：预热的浏览器没用上，已关闭")
+            logger.info("Oyunfor：预热的连接没用上，已关闭")
             self._lock.release()
             return
         self._warm = None
-        session = {"recorder": recorder, "creds": creds, "prepared": prepared,
-                   "context": context, "closer": closer, "shop": shop}
-        self._purchase_worker(job, request, session=session)
+        handover = {"recorder": recorder, "creds": creds, "prepared": prepared, "session": session}
+        self._purchase_worker(job, request, handover=handover)
 
     def start_check(self, reply: Optional[dict] = None) -> Tuple[bool, str]:
         if self._lock is None:
@@ -922,47 +919,91 @@ class OyunforGiftCard(_PluginBase):
         threading.Thread(target=self._check_worker, args=(job,), daemon=True, name=f"oyunfor-check-{job.id}").start()
         return True, "正在检查 Oyunfor 登录状态和余额……"
 
-    # ------------------------------------------------------------------ 浏览器会话
+    # ------------------------------------------------------------------ 连接（直连 + 需要时才启动的浏览器）
     def _run_dir(self, job: _Job) -> Path:
         path = self.get_data_path() / "runs" / job.id
         path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def _open_session(self, recorder: StepRecorder, creds: Dict[str, str]) -> Tuple[Any, Any, OyunforShop]:
-        state = None
-        session = self.get_data_path() / SESSION_FILE
-        if session.exists():
-            try:
-                state = json.loads(self._vault.read_file(session, purpose="session").decode("utf-8"))
-            except (VaultError, ValueError) as err:
-                recorder.note(f"上次的登录状态无法解密，已丢弃：{err}")
-                session.unlink(missing_ok=True)
-        context, closer, engine = launch_browser(
-            headless=self._headless, proxy=self._proxy(), storage_state=state,
-            humanize=bool(getattr(settings, "CLOAKBROWSER_HUMANIZE", False)) and self._pause_scale > 0,
-            log=recorder.note, browser_type=str(getattr(settings, "PLAYWRIGHT_BROWSER_TYPE", "") or "chromium"))
-        recorder.note(f"浏览器已启动：{engine}" + ("（沿用上次的登录状态）" if state else ""))
-        if not state:
-            cookies = parse_cookie(creds.get("cookie"))
-            if cookies:
-                added = add_cookies(context, cookies, self._base_url, log=recorder.note)
-                recorder.note(f"已写入 {added} 个 Cookie")
-        page = context.new_page()
-        page.set_default_timeout(30000)
-        overrides, _ = load_overrides(self._selectors)
-        shop = OyunforShop(context, page, base_url=self._base_url, log=recorder.note, recorder=recorder,
-                           overrides=overrides, nav_timeout=self._nav_timeout,
-                           pause_scale=self._pause_scale * (FAST_PAUSE_SCALE if self._fast_mode else 1.0))
-        return context, closer, shop
-
-    def _save_state(self, context: Any, keep: bool):
-        session = self.get_data_path() / SESSION_FILE
+    def _load_state(self, recorder: StepRecorder) -> Tuple[Optional[Dict[str, Any]], str]:
+        """上次保存的登录状态（Playwright storage_state）和当时浏览器的 UA"""
+        path = self.get_data_path() / SESSION_FILE
+        if not path.exists():
+            return None, ""
         try:
-            if keep:
-                state = context.storage_state()
-                self._vault.write_file(session, json.dumps(state).encode("utf-8"), purpose="session")
-            else:
-                session.unlink(missing_ok=True)
+            data = json.loads(self._vault.read_file(path, purpose="session").decode("utf-8"))
+        except (VaultError, ValueError) as err:
+            recorder.note(f"上次的登录状态无法解密，已丢弃：{err}")
+            path.unlink(missing_ok=True)
+            return None, ""
+        if isinstance(data, dict) and isinstance(data.get("state"), dict):
+            return data["state"], str(data.get("ua") or "")
+        # 1.x 保存的是裸的 storage_state
+        return (data, "") if isinstance(data, dict) else (None, "")
+
+    def _new_session(self, recorder: StepRecorder, creds: Dict[str, str]) -> Session:
+        state, user_agent = self._load_state(recorder)
+        host = urlparse(self._base_url).hostname or ""
+        domain = cookie_domain(host)
+        site = domain.lstrip(".")
+        if state:
+            cookies = [c for c in state.get("cookies") or [] if site in str(c.get("domain") or "")]
+        else:
+            cookies = [{"name": name, "value": value, "domain": domain, "path": "/"}
+                       for name, value in parse_cookie(creds.get("cookie")).items()]
+        overrides, _ = load_overrides(self._selectors)
+        proxy = self._proxy_address()
+
+        def make_http() -> HttpTransport:
+            return HttpTransport(self._base_url, cookies, user_agent=user_agent, proxy=proxy,
+                                 timeout=min(30, self._nav_timeout))
+
+        http_factory = make_http if self._direct else None
+
+        def browser_factory(extra_cookies: List[Dict[str, Any]]):
+            context, closer, engine = launch_browser(
+                headless=self._headless, proxy=self._proxy(), storage_state=state,
+                humanize=bool(getattr(settings, "CLOAKBROWSER_HUMANIZE", False)) and self._pause_scale > 0,
+                log=recorder.note, browser_type=str(getattr(settings, "PLAYWRIGHT_BROWSER_TYPE", "") or "chromium"))
+            recorder.note(f"浏览器已启动：{engine}" + ("（沿用上次的登录状态）" if state else ""))
+            if not state:
+                plain = parse_cookie(creds.get("cookie"))
+                if plain:
+                    added = add_cookies(context, plain, self._base_url, log=recorder.note)
+                    recorder.note(f"已写入 {added} 个 Cookie")
+            if extra_cookies:
+                # 直连时网站发的最新 Cookie（同一个会话 / 购物车）
+                items = [{"name": c["name"], "value": c["value"], "domain": c.get("domain") or domain,
+                          "path": c.get("path") or "/", "secure": bool(c.get("secure", True))}
+                         for c in extra_cookies if c.get("name") and c.get("value") is not None]
+                try:
+                    context.add_cookies(items)
+                except Exception:  # noqa
+                    add_cookies(context, {c["name"]: c["value"] for c in items}, self._base_url, log=recorder.note)
+            page = context.new_page()
+            page.set_default_timeout(30000)
+            shop = OyunforShop(context, page, base_url=self._base_url, log=recorder.note, recorder=recorder,
+                               overrides=overrides, nav_timeout=self._nav_timeout,
+                               pause_scale=self._pause_scale * (FAST_PAUSE_SCALE if self._fast_mode else 1.0))
+            return context, closer, shop
+
+        session = Session(self._base_url, recorder, overrides, http_factory=http_factory,
+                          browser_factory=browser_factory, retry_scale=self._pause_scale)
+        session.user_agent = user_agent
+        session.previous_state = state
+        return session
+
+    def _save_state(self, session: Session, keep: bool):
+        path = self.get_data_path() / SESSION_FILE
+        try:
+            if not keep:
+                path.unlink(missing_ok=True)
+                return
+            state = session.export_state(getattr(session, "previous_state", None))
+            if not state or not state.get("cookies"):
+                return
+            data = {"state": state, "ua": session.user_agent or ""}
+            self._vault.write_file(path, json.dumps(data).encode("utf-8"), purpose="session")
         except Exception as err:
             logger.warning(f"Oyunfor：保存登录状态失败 - {type(err).__name__}")
 
@@ -979,13 +1020,13 @@ class OyunforGiftCard(_PluginBase):
             return creds["username"], creds["password"]
         return None
 
-    def _purchase_worker(self, job: _Job, request: PurchaseRequest, session: Optional[Dict[str, Any]] = None):
+    def _purchase_worker(self, job: _Job, request: PurchaseRequest, handover: Optional[Dict[str, Any]] = None):
         """
-        :param session: 快速下单预热好的浏览器（同一个线程里启动的）：直接用，不再启动、不再清空购物车
+        :param handover: 快速下单预热好的连接（同一个线程里建的）：直接用，不再重新连接、不再清空购物车
         """
         result: Optional[PurchaseResult] = None
-        session = session or {}
-        recorder = session.get("recorder") or self._make_recorder(job)
+        handover = handover or {}
+        recorder = handover.get("recorder") or self._make_recorder(job)
         try:
             what = "演练" if request.dry_run else "购买"
             target = (f"{request.amount} TL" if request.amount and (
@@ -999,32 +1040,27 @@ class OyunforGiftCard(_PluginBase):
                 self.send(job.reply, f"【Oyunfor 开始{what}】", f"{target} × {request.quantity}",
                           buttons=cancel if edit else None, edit=edit)
             # 敏感信息只在这里解密，任务结束即丢弃
-            creds = session.get("creds") or self.read_secrets()
+            creds = handover.get("creds") or self.read_secrets()
             request.card = CardInfo(number=creds.get("card_number", ""), holder=creds.get("card_holder", ""),
                                     expiry=creds.get("card_expiry", ""), cvv=creds.get("card_cvv", ""),
                                     use_saved=True)
-            context = closer = None
+            session: Optional[Session] = handover.get("session")
             try:
                 # Playwright 同步接口不能运行在带事件循环的线程里：这里是独立线程
-                if session.get("shop") is not None:
-                    context, closer, shop = session["context"], session["closer"], session["shop"]
-                else:
-                    context, closer, shop = self._open_session(recorder, creds)
-                result = run_purchase(shop, request, _PluginInteraction(self, job), login=self._login_of(creds),
-                                      clear_cart=self._clear_cart, prepared=session.get("prepared"))
-                if shop.catalog_seen:
-                    # 打开过分类页：顺手把各面额的商品编号存下来，下次直接加入购物车
-                    self._save_catalog(shop.catalog_seen)
-                self._save_state(context, keep=result.status != "login_required")
+                if session is None:
+                    session = self._new_session(recorder, creds)
+                result = run_purchase(session, request, _PluginInteraction(self, job), login=self._login_of(creds),
+                                      clear_cart=self._clear_cart, prepared=handover.get("prepared"))
+                if session.catalog_seen:
+                    # 读过分类页：顺手把各面额的商品编号存下来，下次直接加入购物车
+                    self._save_catalog(session.catalog_seen)
+                self._save_state(session, keep=result.status != "login_required")
             finally:
                 creds = {}
-                session.clear()
+                handover.clear()
                 request.card = CardInfo()
-                if closer:
-                    try:
-                        closer()
-                    except Exception:  # noqa
-                        pass
+                if session is not None:
+                    session.close()
         except Exception as err:
             logger.error(f"Oyunfor：任务异常 - {type(err).__name__}: {str(err)[:200]}")
             result = PurchaseResult(status="error", message=f"{type(err).__name__}: {str(err)[:200]}",
@@ -1044,21 +1080,19 @@ class OyunforGiftCard(_PluginBase):
         info: Dict[str, Any] = {}
         try:
             creds = self.read_secrets()
-            context = closer = None
+            session: Optional[Session] = None
             try:
-                context, closer, shop = self._open_session(recorder, creds)
-                info = check_account(shop, login=self._login_of(creds), interaction=_PluginInteraction(self, job))
-                self._save_state(context, keep=info.get("logged_in") is not False)
+                session = self._new_session(recorder, creds)
+                info = check_account(session, login=self._login_of(creds), interaction=_PluginInteraction(self, job))
+                self._save_state(session, keep=info.get("logged_in") is not False)
             finally:
                 creds = {}
-                if closer:
-                    try:
-                        closer()
-                    except Exception:  # noqa
-                        pass
+                if session is not None:
+                    session.close()
         except Exception as err:
-            logger.error(f"Oyunfor：检查账户异常 - {type(err).__name__}: {str(err)[:200]}")
-            info = {"logged_in": None, "balance": None, "message": f"{type(err).__name__}: {str(err)[:200]}"}
+            message = getattr(err, "message", None) or f"{type(err).__name__}: {str(err)[:200]}"
+            logger.error(f"Oyunfor：检查账户异常 - {message}")
+            info = {"logged_in": None, "balance": None, "message": message}
         finally:
             info["time"] = self._now_str()
             info["run"] = job.id
@@ -1090,6 +1124,7 @@ class OyunforGiftCard(_PluginBase):
             "price": product.price if product else None,
             "quantity": request.quantity,
             "total": result.total,
+            "charge": result.charge,
             "pay_mode": result.paid_by or request.pay_mode,
             "dry_run": request.dry_run,
             "code": result.status,
@@ -1132,6 +1167,9 @@ class OyunforGiftCard(_PluginBase):
             if paid_by == "balance" and request.pay_mode in ("card", "binance"):
                 # 设置的是银行卡 / 币安，但余额够付，网站直接用余额下单了
                 how = "余额够付，直接用余额支付，" + ("没有刷卡" if request.pay_mode == "card" else "没有用币安")
+            elif paid_by in ("card", "binance") and result.charge is not None:
+                # 余额不够：只用银行卡 / 币安补差额，其余从余额扣
+                how = f"{PAY_MODE_SHORT.get(paid_by, paid_by)}补 {result.charge:.2f} TL，其余从余额扣"
             else:
                 how = PAY_MODE_SHORT.get(paid_by, paid_by)
             lines.append(f"💳 应付：{result.total:.2f} TL（{how}）")
@@ -1596,35 +1634,31 @@ class OyunforGiftCard(_PluginBase):
     def _keepalive_worker(self, job: _Job, attempt: int):
         recorder = StepRecorder(None, lambda text: logger.info(f"Oyunfor：{text}"))
         creds: Dict[str, str] = {}
-        closer = None
+        session: Optional[Session] = None
         info: Dict[str, Any] = {"logged_in": None, "balance": None, "message": ""}
         catalog: Dict[int, Dict[str, Any]] = {}
         try:
             creds = self.read_secrets()
-            context, closer, shop = self._open_session(recorder, creds)
+            session = self._new_session(recorder, creds)
             # 没登录时有账号密码会自动重新登录（要邮箱验证码时会发消息问你）
-            info = check_account(shop, login=self._login_of(creds), interaction=_PluginInteraction(self, job))
+            info = check_account(session, login=self._login_of(creds), interaction=_PluginInteraction(self, job))
             if info.get("logged_in") is not False:
                 if self._quick_mode:
                     try:
-                        shop.goto(CATEGORY_PATH, "礼品卡分类页")
-                        shop.wait_products()
-                        catalog = self._save_catalog(shop.read_catalog())
+                        catalog = self._save_catalog(read_catalog(session))
                     except Exception as err:  # noqa
                         recorder.note(f"刷新商品编号没成功（不影响检查）：{type(err).__name__}")
-                self._save_state(context, keep=True)
+                self._save_state(session, keep=True)
             else:
                 # 登录状态已失效：丢掉保存的状态，下次用安全录入里的 Cookie 重新开始
-                self._save_state(context, keep=False)
+                self._save_state(session, keep=False)
         except Exception as err:  # noqa
-            info = {"logged_in": None, "balance": None, "message": f"{type(err).__name__}: {str(err)[:160]}"}
+            message = getattr(err, "message", None) or f"{type(err).__name__}: {str(err)[:160]}"
+            info = {"logged_in": None, "balance": None, "message": message}
         finally:
             creds = {}
-            if closer:
-                try:
-                    closer()
-                except Exception:  # noqa
-                    pass
+            if session is not None:
+                session.close()
             self._job = None
             self._lock.release()
         logged = info.get("logged_in")
@@ -1722,10 +1756,13 @@ class OyunforGiftCard(_PluginBase):
                 hint(3, "VTextField", "加密保存的截图保留几次", model="keep_runs", label="保留运行记录", type="number"),
             ]},
             {"component": "VRow", "content": [
-                hint(3, "VSwitch", "点击之间的停顿缩短到约 30%；遇到网站拦截再关掉", model="fast_mode", label="快速模式"),
-                hint(9, "VSwitch", "用保存的商品编号直接加入购物车（不打开商品列表）；在机器人里点面额时就提前打开浏览器、"
-                                   "清空购物车；检查 Cookie 时顺便刷新商品编号（不检查时凌晨 "
-                                   f"{CATALOG_REFRESH_HOUR:02d}:{CATALOG_REFRESH_MINUTE:02d} 刷新）。对不上时自动改回老办法",
+                hint(3, "VSwitch", "购物车和余额下单直接发请求，不开浏览器（几秒完成）；被 Cloudflare 拦住会自动改用浏览器",
+                     model="direct", label="直连模式"),
+                hint(3, "VSwitch", "浏览器里点击之间的停顿缩短到约 30%；遇到网站拦截再关掉", model="fast_mode",
+                     label="快速模式"),
+                hint(6, "VSwitch", "记住各面额的商品编号，购买时不再读商品页；在机器人里点面额时就提前连上、清空购物车"
+                                   "（银行卡 / 币安还会提前启动浏览器）；检查 Cookie 时顺便刷新商品编号（不检查时凌晨 "
+                                   f"{CATALOG_REFRESH_HOUR:02d}:{CATALOG_REFRESH_MINUTE:02d} 刷新）",
                      model="quick_mode", label="快速下单"),
             ]},
             {"component": "VRow", "content": [
@@ -1771,7 +1808,8 @@ class OyunforGiftCard(_PluginBase):
             "keepalive_cron": DEFAULT_KEEPALIVE_CRON,
             "verify_timeout": 300, "pay_timeout": 15, "nav_timeout": 60,
             "use_proxy": False, "proxy_url": "",
-            "headless": False, "clear_cart": True, "fast_mode": True, "quick_mode": True, "show_code": True,
+            "headless": False, "clear_cart": True, "fast_mode": True, "quick_mode": True, "direct": True,
+            "show_code": True,
             "keep_runs": 10,
             "selectors": "", "history_days": 180,
         }

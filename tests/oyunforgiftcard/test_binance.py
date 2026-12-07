@@ -6,10 +6,12 @@ import time
 from app.core.event import Event
 from app.schemas.types import EventType
 
-from .conftest import codes_of, make_config, run, wait_idle, wait_message
+from .conftest import Site, codes_of, make_config, run, wait_idle, wait_message
 
 
 def _binance(oyun, **extra):
+    # 余额为 0：整单都要用币安补（余额够时网站只给「用余额下单」）
+    Site.set(balance="0")
     oyun.init_plugin(make_config(pay_mode="binance", **extra))
 
 
@@ -26,7 +28,7 @@ def test_binance_dry_run_does_not_create_payment(oyun, site):
     record = run(oyun)
     assert record["code"] == "dry_run", record
     assert "binance pay" in record["message"].lower() or "付款前一步" in record["message"]
-    assert not site.posts("/odeme")
+    assert not site.posts("/payment/paymentSender")
 
 
 def test_binance_onsite_qr_and_link_then_auto_redirect(oyun, site):
@@ -96,18 +98,6 @@ def test_binance_hosted_checkout(oyun, site):
     assert record["code"] == "success", record
     assert codes_of(oyun, record) == ["X01001QZ1ABCDEFG"]
 
-
-def test_binance_option_is_a_button(oyun, site):
-    site.set(checkout_style="buttons")
-    _binance(oyun, dry_run=True)
-    assert run(oyun)["code"] == "dry_run"
-    assert not site.posts("/odeme")
-    _binance(oyun)
-    _start_and_get_prompt(oyun)
-    assert site.posts("/odeme")[-1]["data"]["method"] == "binance"
-    site.binance_pay(1001)
-    assert wait_idle(oyun, 90)
-    assert oyun.get_data("history")[-1]["code"] == "success"
 
 
 def test_binance_timeout_without_payment(oyun, site):

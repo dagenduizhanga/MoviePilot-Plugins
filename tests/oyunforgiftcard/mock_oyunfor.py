@@ -1,8 +1,9 @@
 """
 本地模拟的 Oyunfor + 支付网关 + 银行 3DS 页面（仅供离线测试）。
 
-页面结构是按土耳其电商常见写法臆造的，用来验证插件的流程、启发式定位和 3DS 转发逻辑，
-不代表 oyunfor.com 的真实页面。
+购物车页（/sepetim）和购物车接口（basket/addBasket、basket/updateBasket、basket/removeBasketProduct、
+orders/siparisTamamla，含每次都换的 csrf_token 与 tokenref）照真实网站的结构写；
+支付网关、银行验证页、币安收银台是臆造的，用来验证插件的流程和 3DS 转发逻辑。
 - 主站：http://127.0.0.1:PORT
 - 支付网关 / 银行验证页：http://localhost:PORT（与主站不同源，模拟跨域 iframe）
 """
@@ -59,13 +60,15 @@ def _default_state():
         "show_buy_now": True,
         "cart_row_style": "plain",      # plain / real（真实购物车：右上角 ×、Adet 数量框带 −/+）
         "add_qty": 1,                   # 列表上点一次加入购物车加几件（模拟数量异常）
-        "cart_path": "/sepet",          # 购物车地址
+        "cart_path": "/sepetim",        # 购物车地址
         "header_cart": "text",          # text / icon（只有购物车图标和数量）
-        "cart_button": "odemeye_gec",   # odemeye_gec / satinal_link / satinal_submit / tamamla_submit / oyunfor
+        "cart_button": "oyunfor",       # oyunfor（真实购物车）/ odemeye_gec / satinal_link / satinal_submit / tamamla_submit
+        "csrf": "tok-0",                # 购物车页的 csrf_token（每次打开购物车、每次接口返回都会换）
+        "order_reply": "",              # 下单接口强制返回的内容（JSON），模拟网站拒绝下单
         "cf_error_path": CATEGORY,      # 这个地址接下来 cf_error_left 次返回 Cloudflare 520 错误页
         "cf_error_left": 0,
         "balance_label": "Bakiye ile Öde",
-        "listing_style": "plain",      # plain / ajax / nobuttons / empty / oyunfor（真实写法：div.addToCart + data-id）
+        "listing_style": "oyunfor",    # oyunfor（真实写法：div.addToCart + data-id）/ plain / ajax / nobuttons / empty
         "binance_mode": "onsite",      # onsite / hosted
         "binance_autoredirect": True,
         "binance_paid": [],
@@ -347,16 +350,38 @@ class Handler(BaseHTTPRequestHandler):
                 if not stock:
                     return self.send_json({"msg": "Ürün stokta bulunmamaktadır"})
                 qty = max(1, int(data.get("counts") or 1))
-                item = {"product": key, "qty": qty}
-                if key == "custom":
-                    try:
-                        item["price"] = float(data.get("tutar") or 0)
-                    except ValueError:
-                        item["price"] = 0.0
-                STATE["cart"].append(item)
-                items = [{"productID": PRODUCT_IDS[i["product"]], "productName": PRODUCTS[i["product"]]["listing"],
+                existing = next((i for i in STATE["cart"] if i["product"] == key), None)
+                if existing and key != "custom":
+                    existing["qty"] += qty
+                else:
+                    item = {"product": key, "qty": qty}
+                    if key == "custom":
+                        try:
+                            item["price"] = float(data.get("tutar") or 0)
+                        except ValueError:
+                            item["price"] = 0.0
+                    STATE["cart"].append(item)
+                items = [{"productID": f"{PRODUCT_IDS[i['product']]}-1", "productName": PRODUCTS[i["product"]]["listing"],
                           "countP": i["qty"]} for i in STATE["cart"]]
             return self.send_json(items)
+        if path == "/basket/removeBasketProduct":
+            key = (data.get("productID") or "").split("-")[0]
+            with LOCK:
+                STATE["cart"] = [i for i in STATE["cart"] if PRODUCT_IDS[i["product"]] != key]
+            return self.send_json({"status": 1, "msg": "Ürün Sepetten Silindi"})
+        if path == "/basket/updateBasket":
+            with LOCK:
+                if data.get("csrf") != STATE["csrf"]:
+                    return self.send_json({"post": data.get("csrf"), "session": STATE["csrf"], "tokenref": "x"})
+                key = (data.get("productID") or "").split("-")[0]
+                for item in STATE["cart"]:
+                    if PRODUCT_IDS[item["product"]] == key:
+                        item["qty"] = max(1, int(data.get("adet") or 1))
+                total = self.cart_total()
+                token = self.rotate_csrf()
+                short = STATE["balance"] + 0.001 < total
+            return self.send_json({"odemeYap": 1 if short else 0, "adet": int(data.get("adet") or 1),
+                                   "msg": f"{total:.2f}", "csrf_token": token})
         if path == "/sepet/adet":
             idx = int(data.get("index") or 0)
             with LOCK:
@@ -372,8 +397,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/sepet/onay":
             return self.redirect("/odeme")
         if path == "/orders/siparisTamamla":
-            # 真实站点：余额够就直接用余额下单
+            # 真实站点：要登录、csrf 要对；余额够就直接用余额下单
+            if not self.session():
+                return self.send_json({"status": 2, "msg": "Üye Girişi Yapmalısınız"})
             with LOCK:
+                if data.get("csrf") != STATE["csrf"]:
+                    return self.send_json({"post": data.get("csrf"), "session": STATE["csrf"], "tokenref": "x"})
+                if STATE["order_reply"]:
+                    return self.send_json(json.loads(STATE["order_reply"]))
+                token = self.rotate_csrf()
                 cart, total = list(STATE["cart"]), self.cart_total()
                 ok = bool(cart) and STATE["balance"] + 0.001 >= total
                 if ok:
@@ -386,8 +418,8 @@ class Handler(BaseHTTPRequestHandler):
                                                  "codes": make_codes(order_id, qty), "method": "bakiye"}
                     STATE["cart"] = []
             if not ok:
-                return self.send_json({"status": 0, "msg": "Bakiyeniz yetersiz."})
-            return self.send_json({"status": 1, "msg": "Siparişiniz başarıyla oluşturuldu."})
+                return self.send_json({"status": 0, "msg": "Bakiyeniz yetersiz.", "csrf_token": token})
+            return self.send_json({"status": 1, "msg": "Siparişiniz başarıyla oluşturuldu.", "csrf_token": token})
         if path == "/payment/paymentSender":
             # 补差额页的「Ödeme Yap」：建一笔待付订单，返回网关地址（真实站点在新标签页打开 PayTR）
             method = data.get("method")
@@ -438,7 +470,10 @@ class Handler(BaseHTTPRequestHandler):
             stock = STATE["stock"]
             buy_now = STATE["show_buy_now"]
         if stock:
-            buttons = f"""<form method="post" action="/sepet/ekle" id="f1"><input type="hidden" name="product" value="{key}">
+            # 真实商品页上也是 div.addToCart[data-id]（名字用列表上的写法，如链接写 1000、卡片却是 2000 TL）
+            buttons = (f'<div class="button addToCart desktop" data-id="{PRODUCT_IDS[key]}" data-type="1" '
+                       f'data-price="{p["price"]:.2f}" data-options="[]" data-name="{html.escape(p["listing"])}">'
+                       f'SEPETE EKLE</div>') + f"""<form method="post" action="/sepet/ekle" id="f1"><input type="hidden" name="product" value="{key}">
 <label>Adet</label><input type="number" name="adet" value="1" min="1" class="qty">
 <button type="submit" class="btn-cart">Sepete Ekle</button>
 {'<button type="submit" formaction="/sepet/hemen-al" class="btn-buy">Hemen Al</button>' if buy_now else ''}</form>"""
@@ -498,8 +533,9 @@ class Handler(BaseHTTPRequestHandler):
         cards = []
         for key, p in PRODUCTS.items():
             if not stock:
+                # 和真实网站一样：缺货的商品没有「SEPETE EKLE」，换成「Stok Gelince Haber Ver」
                 cards.append(f"""<div class="product-item"><h3 class="name">{html.escape(p["listing"])}</h3>
-<div class="price">{p["price"]:.2f} TL</div><span class="badge">Stokta Yok</span></div>""")
+<div class="price">{p["price"]:.2f} TL</div><div class="button stockNotify" data-id="{PRODUCT_IDS[key]}"><span>Stok Gelince Haber Ver</span></div></div>""")
                 continue
             inputs = ('<input class="itunesInput itunesTL desktop" placeholder="Tutar giriniz."> . '
                       '<input class="itunesInput itunesKURUS desktop" maxlength="2">') if key == "custom" else ""
@@ -549,7 +585,16 @@ setTimeout(() => {
         script = script.replace("<script>", f"<script>\nconst REDIRECT_MS = {redirect_ms}; const CART_PATH = {json.dumps(cart_path)};", 1)
         return self.page("Apple Store", f"<h1>App Store Card</h1><div id='toast' style='display:none'></div><div id='list'>Yükleniyor...</div>{script}")
 
+    def rotate_csrf(self):
+        """和真实网站一样：每次打开购物车 / 每次接口返回都换新的 csrf_token（调用方持有 LOCK）"""
+        STATE["csrf"] = "tok-" + str(int(STATE["csrf"].split("-")[-1]) + 1)
+        return STATE["csrf"]
+
     def cart_page(self):
+        with LOCK:
+            kind = STATE["cart_button"]
+        if kind == "oyunfor":
+            return self.cart_page_oyunfor()
         with LOCK:
             cart = list(STATE["cart"])
             total = self.cart_total()
@@ -575,6 +620,56 @@ setTimeout(() => {
         return self.page("Sepetim", f"""<h1>Sepetim</h1><table>{rows}</table>
 <div class="summary"><h3>Sipariş Özeti</h3><div class="cart-total">Tutar: {total:.2f} TL</div></div><a href="/" class="btn">Alışverişe Devam Et</a>
 {self.cart_button()}""")
+
+    def cart_page_oyunfor(self):
+        """照真实的 /sepetim 写：csrf meta、商品行（× / Adet）、Sipariş Özeti 里的总额和按钮、脚本里的 userPrice"""
+        logged = bool(self.session())
+        with LOCK:
+            token = self.rotate_csrf()
+            cart = list(STATE["cart"])
+            total = self.cart_total()
+            balance = STATE["balance"]
+        rows = []
+        for item in cart:
+            key = f"{PRODUCT_IDS[item['product']]}-1"
+            name = html.escape(PRODUCTS[item["product"]]["listing"])
+            price = self.item_price(item)
+            rows.append(f"""<div class="sepetItem sepetItem{key}"> <div class="removeBasket sepettenCikar" data-productName="{name}" data-productPrice="{price:.2f}" data-productID="{key}" data-productType="1" style="float:right;cursor:pointer"> <i class="far fa-2x fa-times sepettenCikar" data-productID="{key}" data-productType="1" title="Sepetten Sil">×</i> </div>
+<div class="nameProd"><span class="name_spec notranslate"> {name} </span></div>
+<div class="priceProd prc"><span class="special_title"> Adet Fiyatı </span> <span class="dfiyat" data-id="{key}" data-fiyat="{price:.2f}">{price:.2f} TL</span></div>
+<div class="qtyProd"><div class="special_text"> Adet </div><div class="quantity"><button type="button" class="qtyMinus sepetAdetAzalt" data-productID="{key}" data-productType="1">−</button>
+<input type="text" data-productID="{key}" data-productType="1" class="text-center qty adet{key} adetonChange mtadetler" value="{item['qty']}">
+<button data-productID="{key}" data-productType="1" class="qtyPlus sepetAdetArtir">+</button></div></div></div>""")
+        if not logged:
+            button = ('<button type="button" class="btn checkCart float-right alisVerisiTamamla" '
+                      'onclick="redirectByValidate();">Alışverişi Tamamla</button>')
+            script = "function redirectByValidate(){ location.href = '/giris'; }"
+            user_price = ""
+        elif balance + 0.001 >= total:
+            button = ('<button type="button" class="btn checkCart float-right siparisTamamla alisVerisiTamamla">'
+                      '<i class="far fa-credit-card"></i>&nbsp;Alışverişi Tamamla</button>')
+            script = """document.querySelector('.siparisTamamla').addEventListener('click', function () {
+  this.disabled = true;
+  const body = 'csrf=' + encodeURIComponent(document.querySelector("meta[name='csrf_token']").content);
+  fetch('/orders/siparisTamamla', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body})
+    .then(r => r.json()).then(a => { if (a.status == 1) setTimeout(() => { location.href = '/profil/aldiklarim?islem=ok'; }, 300); else location.reload(); });
+});"""
+            user_price = f"{balance:.2f}"
+        else:
+            lira, kurus = f"{total - balance:.2f}".split(".")
+            button = ('<button type="button" class="btn checkCart float-right odmbttn alisVerisiTamamlaOdemeYap">'
+                      '<i class="far fa-credit-card"></i>&nbsp;Ödeme Yap</button>')
+            script = ("document.querySelector('.alisVerisiTamamlaOdemeYap').addEventListener('click', function () {"
+                      f"  setTimeout(() => {{ location.href = '/profil/odemeyap/{lira}/{kurus}'; }}, 300); }});")
+            user_price = f"{balance:.2f}"
+        empty = "" if cart else "<p>Sepetinizde ürün bulunmamaktadır.</p>"
+        body = f"""<h1>Sepetim</h1><div class="sepetDetail">{''.join(rows)}{empty}</div>
+<div class="sum"><div class="sumTitle">Sipariş Özeti</div><div class="sumDetail"><div class="priceDetail"><div class="priceItem notranslate">
+<div class="grandPrice"><div class="float-left">Tutar:</div><div class="float-right genelToplam ">{total:.2f} TL</div></div></div></div>
+<div class="alisverisTamamlaRealDiv"> {button} </div></div></div>
+<script>var userPrice = parseFloat("{user_price}"); {script}</script>"""
+        page = self.page("Sepetim", body)
+        return page.replace("<head>", f'<head><meta name="csrf_token" content="{token}">', 1)
 
     def cart_button(self):
         with LOCK:
