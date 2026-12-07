@@ -36,7 +36,7 @@ from app.plugins import _PluginBase
 from app.schemas import NotificationType
 from app.schemas.types import EventType
 
-from .api import HttpTransport, cookie_domain
+from .api import HttpTransport, clean_cookies, cookie_domain, cookie_domain_for
 from .browser import add_cookies, launch_browser, playwright_proxy
 from .flow import Session, check_account, prepare, read_catalog, run_purchase
 from .secure_page import (FIELDS, SECURITY_HEADERS, mask_value, render_error, render_form, render_result,
@@ -209,7 +209,7 @@ class OyunforGiftCard(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/dagenduizhanga/MoviePilot-Plugins/main/icons/oyunforgiftcard.png"
     # 插件版本
-    plugin_version = "2.0.1"
+    plugin_version = "2.0.2"
     # 插件作者
     plugin_author = "dagenduizhanga"
     # 作者主页
@@ -937,10 +937,17 @@ class OyunforGiftCard(_PluginBase):
             recorder.note(f"上次的登录状态无法解密，已丢弃：{err}")
             path.unlink(missing_ok=True)
             return None, ""
+        host = urlparse(self._base_url).hostname or ""
         if isinstance(data, dict) and isinstance(data.get("state"), dict):
-            return data["state"], str(data.get("ua") or "")
-        # 1.x 保存的是裸的 storage_state
-        return (data, "") if isinstance(data, dict) else (None, "")
+            state, ua = dict(data["state"]), str(data.get("ua") or "")
+        elif isinstance(data, dict):
+            # 1.x 保存的是裸的 storage_state
+            state, ua = dict(data), ""
+        else:
+            return None, ""
+        if isinstance(state.get("cookies"), list):
+            state["cookies"] = clean_cookies(state["cookies"], host)
+        return state, ua
 
     def _new_session(self, recorder: StepRecorder, creds: Dict[str, str]) -> Session:
         state, user_agent = self._load_state(recorder)
@@ -950,8 +957,9 @@ class OyunforGiftCard(_PluginBase):
         if state:
             cookies = [c for c in state.get("cookies") or [] if site in str(c.get("domain") or "")]
         else:
-            cookies = [{"name": name, "value": value, "domain": domain, "path": "/"}
-                       for name, value in parse_cookie(creds.get("cookie")).items()]
+            cookies = [{"name": name, "value": value, "domain": cookie_domain_for(name, host), "path": "/"}
+                       for name, value in parse_cookie(creds.get("cookie")).items()
+                       if not (self._clear_cart and name.lower() == "inbasket")]
         overrides, _ = load_overrides(self._selectors)
         proxy = self._proxy_address()
 
@@ -969,18 +977,25 @@ class OyunforGiftCard(_PluginBase):
             recorder.note(f"浏览器已启动：{engine}" + ("（沿用上次的登录状态）" if state else ""))
             if not state:
                 plain = parse_cookie(creds.get("cookie"))
+                if self._clear_cart:
+                    plain = {k: v for k, v in plain.items() if k.lower() != "inbasket"}
                 if plain:
                     added = add_cookies(context, plain, self._base_url, log=recorder.note)
                     recorder.note(f"已写入 {added} 个 Cookie")
             if extra_cookies:
-                # 直连时网站发的最新 Cookie（同一个会话 / 购物车）
-                items = [{"name": c["name"], "value": c["value"], "domain": c.get("domain") or domain,
+                # 直连时网站发的最新 Cookie（同一个会话 / 购物车），保留各自原本的域
+                items = [{"name": c["name"], "value": c["value"],
+                          "domain": c.get("domain") or cookie_domain_for(c["name"], host),
                           "path": c.get("path") or "/", "secure": bool(c.get("secure", True))}
                          for c in extra_cookies if c.get("name") and c.get("value") is not None]
                 try:
                     context.add_cookies(items)
                 except Exception:  # noqa
-                    add_cookies(context, {c["name"]: c["value"] for c in items}, self._base_url, log=recorder.note)
+                    for item in items:
+                        try:
+                            context.add_cookies([item])
+                        except Exception:  # noqa
+                            pass
             page = context.new_page()
             page.set_default_timeout(30000)
             shop = OyunforShop(context, page, base_url=self._base_url, log=recorder.note, recorder=recorder,

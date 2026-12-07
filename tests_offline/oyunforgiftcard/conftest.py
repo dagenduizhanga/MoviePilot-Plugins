@@ -17,7 +17,7 @@ if PACKAGE not in sys.modules:
     package = types.ModuleType(PACKAGE)
     package.__path__ = [str(PLUGIN)]
     sys.modules[PACKAGE] = package
-    for name in ("shop", "api", "flow"):
+    for name in ("browser", "shop", "api", "flow"):
         spec = importlib.util.spec_from_file_location(f"{PACKAGE}.{name}", PLUGIN / f"{name}.py")
         module = importlib.util.module_from_spec(spec)
         sys.modules[f"{PACKAGE}.{name}"] = module

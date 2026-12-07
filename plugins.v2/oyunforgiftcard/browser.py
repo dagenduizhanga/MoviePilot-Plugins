@@ -2,6 +2,7 @@
 浏览器启动：优先 MoviePilot 自带的 CloakBrowser（反检测 Chromium），其次 Playwright。
 """
 import os
+import re
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -13,6 +14,42 @@ EXECUTABLE_ENV = "OYUNFOR_BROWSER_EXECUTABLE"
 # 这个环境变量让它不等字体直接截（要在浏览器驱动启动前设置；对截图内容没有别的影响）
 NO_FONT_WAIT_ENV = "PW_TEST_SCREENSHOT_NO_FONTS_READY"
 os.environ.setdefault(NO_FONT_WAIT_ENV, "1")
+
+# 游戏点卡页里带 defer 的死链 / 国内连不上的第三方脚本与统计（会卡住 DOMContentLoaded 整整 60 秒直到超时）。
+# 绝不拦截 oyunfor.com 主站脚本、Cloudflare 质询、PayTR、币安、银行 3DS 或验证码域名。
+BLOCKED_REQUEST_RE = re.compile(
+    r"^https?://(?:[^/?#]*\.)?(?:"
+    r"polyfill\.io|translate\.google\.com|translate\.googleapis\.com|translate-pa\.googleapis\.com|"
+    r"googletagmanager\.com|google-analytics\.com|analytics\.google\.com|doubleclick\.net|"
+    r"googlesyndication\.com|googleadservices\.com|connect\.facebook\.net|criteo\.com|criteo\.net|"
+    r"amazon-adsystem\.com|hotjar\.com|clarity\.ms|mc\.yandex\.ru|onesignal\.com|tawk\.to|jivosite\.com|crisp\.chat"
+    r")(?:[:/?#]|$)|/magic-snowflakes/|/3rd/criteo/|facebook\.com/tr(?:[/?#]|$)",
+    re.I,
+)
+
+
+def should_block_request(url: str) -> bool:
+    """判断这个请求是不是会卡死页面加载的无用第三方脚本 / 统计"""
+    return bool(url and BLOCKED_REQUEST_RE.search(url))
+
+
+def _abort_route(route: Any):
+    try:
+        route.abort()
+    except Exception:  # noqa
+        pass
+
+
+def install_request_filter(context: Any) -> bool:
+    """只拦截匹配 BLOCKED_REQUEST_RE 的死链 / 统计，其余请求原生放行（零额外开销，不影响支付与过盾）"""
+    route_fn = getattr(context, "route", None)
+    if not callable(route_fn):
+        return False
+    try:
+        route_fn(BLOCKED_REQUEST_RE, _abort_route)
+        return True
+    except Exception:  # noqa
+        return False
 
 
 def playwright_proxy(address: Optional[str]) -> Optional[Dict[str, str]]:
@@ -63,6 +100,7 @@ def launch_browser(headless: bool = False, proxy: Optional[Dict[str, str]] = Non
             for extra in ({"humanize": humanize} if humanize else {}, {}):
                 try:
                     context = launch_context(headless=mode, proxy=proxy, **extra, **context_kwargs)
+                    install_request_filter(context)
                     return context, context.close, f"CloakBrowser/{label}"
                 except TypeError:
                     continue
@@ -90,6 +128,7 @@ def launch_browser(headless: bool = False, proxy: Optional[Dict[str, str]] = Non
                 kwargs["executable_path"] = executable
             browser = launcher.launch(**kwargs)
             context = browser.new_context(**context_kwargs)
+            install_request_filter(context)
 
             def closer(_context=context, _browser=browser, _playwright=playwright):
                 for action in (_context.close, _browser.close, _playwright.stop):
@@ -110,10 +149,15 @@ def launch_browser(headless: bool = False, proxy: Optional[Dict[str, str]] = Non
 
 
 def add_cookies(context: Any, cookies: Dict[str, str], base_url: str, log: Callable[[str], None] = print) -> int:
-    """把 Cookie 写入浏览器上下文（域名取站点主域）"""
+    """
+    把 Cookie 写入浏览器上下文：
+    Cloudflare Cookie（cf_clearance / __cf_bm 等）写主域（.oyunfor.com）；
+    其余网站自己的 Cookie（PHPSESSID / InBasket / 登录态）写完整主机域（www.oyunfor.com，不带前导点），
+    否则服务器发 host-only 的 Set-Cookie（如删购物车时的 InBasket=deleted）删不掉主域上的旧值。
+    """
     host = urlparse(base_url).hostname or ""
     parts = host.split(".")
-    domain = "." + ".".join(parts[-2:]) if len(parts) >= 2 and not host.replace(".", "").isdigit() else host
+    root = "." + ".".join(parts[-2:]) if len(parts) >= 2 and not host.replace(".", "").isdigit() else host
     secure = base_url.startswith("https://")
     items = []
     for name, value in cookies.items():
@@ -122,7 +166,9 @@ def add_cookies(context: Any, cookies: Dict[str, str], base_url: str, log: Calla
         if name.startswith("__Host-"):
             items.append({"name": name, "value": value, "url": base_url.rstrip("/") + "/"})
         else:
-            items.append({"name": name, "value": value, "domain": domain, "path": "/", "secure": secure})
+            low = name.lower()
+            dom = root if (low in ("cf_clearance", "__cf_bm", "_cfuvid") or low.startswith(("cf_", "__cf"))) else host
+            items.append({"name": name, "value": value, "domain": dom, "path": "/", "secure": secure})
     added = 0
     try:
         context.add_cookies(items)
@@ -136,3 +182,40 @@ def add_cookies(context: Any, cookies: Dict[str, str], base_url: str, log: Calla
             except Exception:  # noqa
                 log(f"Cookie {item['name']} 写入失败，已跳过")
     return added
+
+
+def clear_browser_cookie(context: Any, name: str, base_url: str = "") -> bool:
+    """从浏览器上下文里删除指定名字的 Cookie（所有域；兼容 Playwright 1.43 之前的版本，绝不清空其他 Cookie）"""
+    target = (name or "").lower()
+    if not target or context is None:
+        return False
+    names: List[str] = []
+    try:
+        names = sorted({str(c["name"]) for c in (context.cookies() or []) if str(c.get("name") or "").lower() == target})
+    except Exception:  # noqa
+        names = [name]
+    if not names:
+        return False
+    cleared = False
+    for cname in names:
+        try:
+            # Playwright >= 1.43 支持按 name 过滤；老版本报 TypeError，绝不调无参 clear_cookies()
+            context.clear_cookies(name=cname)
+            cleared = True
+            continue
+        except TypeError:
+            pass
+        except Exception:  # noqa
+            continue
+        host = urlparse(base_url).hostname or ""
+        parts = host.split(".")
+        domains = {host}
+        if len(parts) >= 2 and not host.replace(".", "").isdigit():
+            domains.add("." + ".".join(parts[-2:]))
+        for dom in domains - {""}:
+            try:
+                context.add_cookies([{"name": cname, "value": "", "domain": dom, "path": "/", "expires": 1}])
+                cleared = True
+            except Exception:  # noqa
+                pass
+    return cleared

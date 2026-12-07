@@ -14,9 +14,11 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import urlparse
 
 from .api import (Cart, ChallengeError, HttpTransport, OyunforApi, OrderReply, PageTransport, SiteDownError, SiteError,
-                  TransportError, find_custom_item, sanitize_page)
+                  TransportError, clean_cookies, find_custom_item, sanitize_page)
+from .browser import clear_browser_cookie
 from .shop import (CATEGORY_PATH, GATEWAY_WAIT, OUT_CANCELLED, OUT_FAILED, OUT_SUCCESS, OUT_TIMEOUT, OYUNFOR_CART_PATH,
                    FlowError, Interaction, OyunforShop, Product, PurchaseRequest, PurchaseResult, StepRecorder,
                    fold, parse_catalog)
@@ -68,6 +70,7 @@ class Session:
                  browser_factory: Optional[Callable[[List[Dict[str, Any]]], Tuple[Any, Callable[[], None], OyunforShop]]] = None,
                  page_transport: Callable[[OyunforShop], Any] = PageTransport, retry_scale: float = 1.0):
         self.base_url = base_url.rstrip("/")
+        self.host = urlparse(self.base_url).hostname or ""
         self.recorder = recorder
         self.overrides = overrides or {}
         self.http_factory = http_factory
@@ -102,8 +105,10 @@ class Session:
         if self.shop is None:
             if not self.browser_factory:
                 raise FlowError("error", "没有可用的浏览器")
-            cookies = self.http.export_cookies() if self.http else []
+            cookies = clean_cookies(self.http.export_cookies(), self.host) if self.http else []
             self.context, self._closer, self.shop = self.browser_factory(cookies)
+            if self.http is not None and not any((c.get("name") or "").lower() == "inbasket" for c in cookies):
+                clear_browser_cookie(self.context, "InBasket", self.base_url)
             try:
                 self.user_agent = str(self.shop.page.evaluate("() => navigator.userAgent") or "")
             except Exception:  # noqa
@@ -111,18 +116,25 @@ class Session:
         return self.shop
 
     def sync_cookies(self):
-        """把直连拿到的最新 Cookie 写进浏览器（同一个会话 / 购物车）"""
+        """把直连拿到的最新 Cookie 写进浏览器（同一个会话 / 购物车），直连已删的 InBasket 一并清除"""
         if self.context is None or self.http is None:
             return
+        exported = clean_cookies(self.http.export_cookies(), self.host)
+        if not any((c.get("name") or "").lower() == "inbasket" for c in exported):
+            clear_browser_cookie(self.context, "InBasket", self.base_url)
         items = [{"name": c["name"], "value": c["value"], "domain": c.get("domain") or "", "path": c.get("path") or "/",
                   "secure": bool(c.get("secure"))}
-                 for c in self.http.export_cookies() if c.get("name") and c.get("value") is not None and c.get("domain")]
+                 for c in exported if c.get("name") and c.get("value") is not None and c.get("domain")]
         if not items:
             return
         try:
             self.context.add_cookies(items)
         except Exception:  # noqa
-            pass
+            for item in items:
+                try:
+                    self.context.add_cookies([item])
+                except Exception:  # noqa
+                    pass
 
     def use_browser(self, reason: str = "") -> OyunforApi:
         """之后的接口请求都在浏览器里发（浏览器还没打开过页面时先打开购物车页，顺便过 Cloudflare 质询）"""
@@ -216,19 +228,26 @@ class Session:
         """要保存的登录状态（Playwright storage_state 格式）"""
         if self.context is not None:
             try:
-                return self.context.storage_state()
+                state = self.context.storage_state()
+                if isinstance(state, dict) and isinstance(state.get("cookies"), list):
+                    state = dict(state)
+                    state["cookies"] = clean_cookies(state["cookies"], self.host)
+                return state
             except Exception:  # noqa
                 return None
         if self.http is None:
             return None
         state = {"cookies": [], "origins": list((previous or {}).get("origins") or [])}
         merged: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
-        for cookie in list((previous or {}).get("cookies") or []) + self.http.export_cookies():
-            key = (cookie.get("name"), (cookie.get("domain") or "").lstrip("."), cookie.get("path") or "/")
+        # 上次保存的 InBasket 不再沿用，避免把直连已经删掉的购物车又带回 session 文件
+        prev_cookies = [c for c in clean_cookies((previous or {}).get("cookies") or [], self.host)
+                        if (c.get("name") or "").lower() != "inbasket"]
+        for cookie in prev_cookies + clean_cookies(self.http.export_cookies(), self.host):
+            key = (cookie.get("name"), (cookie.get("domain") or "").lower(), cookie.get("path") or "/")
             base = merged.get(key, {"httpOnly": False, "sameSite": "Lax", "secure": True, "expires": -1})
             base.update({k: v for k, v in cookie.items() if v is not None})
             merged[key] = base
-        state["cookies"] = list(merged.values())
+        state["cookies"] = clean_cookies(merged.values(), self.host)
         return state
 
     def close(self):
@@ -846,8 +865,9 @@ def prepare(session: Session, login: Optional[Tuple[str, str]] = None, clear_car
     elif clear_cart:
         cleared = True
     if open_browser:
+        # 只提前把浏览器进程启动好，不切走直连也不打开购物车页（省去一次页面加载，付款时直接开补差额页）
         try:
-            session.use_browser()
+            session.browser()
         except Exception as err:  # noqa
             session.note(f"预热：浏览器没启动成功（购买时再试）：{type(err).__name__}")
     session.note("预热完成：已登录" + ("，购物车已清空" if cleared else ""))

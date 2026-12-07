@@ -40,12 +40,65 @@ CHALLENGE_MARKERS = ("_cf_chl_opt", "challenge-platform", "cf-challenge", "<titl
                      "<title>bir dakika", "cf_chl_")
 
 
+# Cloudflare 的 Cookie 域是主域（.oyunfor.com）；网站自己发的（PHPSESSID / InBasket / __ga_sc）都是主机域（www.oyunfor.com）。
+# 如果把 InBasket 错存到 .oyunfor.com，删购物车时服务器发「InBasket=deleted; path=/」（主机域）删不掉它，旧商品永远清不掉。
+WILDCARD_COOKIES = frozenset({"cf_clearance", "__cf_bm", "_cfuvid"})
+HOST_ONLY_COOKIES = frozenset({"inbasket", "phpsessid", "__ga_sc"})
+
+
 def cookie_domain(host: str) -> str:
-    """Cookie 的域：普通域名取主域（.oyunfor.com），IP / localhost 就用它本身"""
+    """站点主域（.oyunfor.com），IP / localhost 返回本身"""
     host = host or ""
     if not host or "." not in host or host.replace(".", "").isdigit():
         return host
     return "." + ".".join(host.split(".")[-2:])
+
+
+def cookie_domain_for(name: str, host: str) -> str:
+    """单个 Cookie 的默认域：Cloudflare Cookie 写主域（.oyunfor.com），其余写完整主机名（www.oyunfor.com）"""
+    low = (name or "").lower()
+    if low in WILDCARD_COOKIES or low.startswith(("cf_", "__cf")):
+        return cookie_domain(host)
+    return host or cookie_domain(host)
+
+
+def clean_cookies(cookies: Iterable[Dict[str, Any]], host: str) -> List[Dict[str, Any]]:
+    """
+    清理旧版本错存到主域（.oyunfor.com）的 Cookie：
+      - 主域上的 InBasket 一律丢弃（网站只在 www.oyunfor.com 写它，主域上的一定是旧版残留，会挡住删购物车）；
+      - PHPSESSID 等主机域 Cookie 同时存在于主域和主机域时去掉主域重复份，只有主域时迁到主机域；
+      - 其他非 Cloudflare Cookie 若主机域已有同名份，也去掉主域重复份。
+    """
+    items = [dict(c) for c in cookies or [] if isinstance(c, dict) and c.get("name") and c.get("value") is not None]
+    root = cookie_domain(host)
+    if not host or root == host:
+        return items
+    host_low = host.lower()
+    root_low = root.lower()
+    host_names = {str(c["name"]).lower() for c in items if str(c.get("domain") or "").lower() == host_low}
+    cleaned: List[Dict[str, Any]] = []
+    seen: Dict[Tuple[str, str, str], int] = {}
+    for c in items:
+        name = str(c["name"])
+        low = name.lower()
+        dom = str(c.get("domain") or "")
+        if dom.lower() == root_low:
+            if low == "inbasket":
+                continue
+            if low in HOST_ONLY_COOKIES:
+                if low in host_names:
+                    continue
+                c["domain"] = host
+                dom = host
+            elif low not in WILDCARD_COOKIES and not low.startswith(("cf_", "__cf")) and low in host_names:
+                continue
+        key = (name, dom.lower(), str(c.get("path") or "/"))
+        if key in seen:
+            cleaned[seen[key]] = c
+        else:
+            seen[key] = len(cleaned)
+            cleaned.append(c)
+    return cleaned
 
 
 # ---------------------------------------------------------------- 错误
@@ -403,11 +456,11 @@ class HttpTransport:
         self.session.headers.update(headers)
         if proxy:
             self.session.proxies = {"http": proxy, "https": proxy}
-        for cookie in cookies or []:
+        for cookie in clean_cookies(cookies or [], self.host):
             name, value = cookie.get("name"), cookie.get("value")
             if not name or value is None:
                 continue
-            domain = cookie.get("domain") or cookie_domain(self.host)
+            domain = cookie.get("domain") or cookie_domain_for(name, self.host)
             try:
                 self.session.cookies.set(name, value, domain=domain, path=cookie.get("path") or "/")
             except Exception:  # noqa
@@ -450,12 +503,32 @@ class HttpTransport:
         try:
             for cookie in jar:
                 out.append({"name": cookie.name, "value": cookie.value,
-                            "domain": cookie.domain or cookie_domain(self.host),
+                            "domain": cookie.domain or cookie_domain_for(cookie.name, self.host),
                             "path": cookie.path or "/", "secure": bool(cookie.secure),
                             "expires": float(cookie.expires) if cookie.expires else -1})
         except Exception:  # noqa
             pass
         return out
+
+    def drop_cookie(self, name: str) -> bool:
+        """从 Cookie Jar 里删掉所有域下的同名 Cookie（清理错存在主域的 InBasket 用）"""
+        jar = getattr(self.session.cookies, "jar", self.session.cookies)
+        target = (name or "").lower()
+        hits = []
+        try:
+            for cookie in list(jar):
+                if (cookie.name or "").lower() == target:
+                    hits.append((cookie.domain, cookie.path, cookie.name))
+        except Exception:  # noqa
+            return False
+        removed = False
+        for domain, path, cname in hits:
+            try:
+                jar.clear(domain, path, cname)
+                removed = True
+            except Exception:  # noqa
+                pass
+        return removed
 
     def close(self):
         try:
@@ -466,7 +539,9 @@ class HttpTransport:
 
 JS_FETCH = r"""
 async ([url, method, body]) => {
-    const opts = {method, credentials: 'same-origin', redirect: 'follow', headers: {}};
+    // 网站给 /sepetim 和 /profil/aldiklarim 返回了 Cache-Control: public, max-age=60，
+    // 必须用 cache: 'no-store'，否则删/加购物车或查新兑换码后会一直读到浏览器 60 秒内的旧缓存。
+    const opts = {method, credentials: 'same-origin', redirect: 'follow', cache: 'no-store', headers: {}};
     if (method === 'POST') {
         opts.headers['X-Requested-With'] = 'XMLHttpRequest';
         opts.headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
@@ -519,6 +594,10 @@ class PageTransport:
         headers = {"cf-mitigated": result.get("mitigated") or ""}
         return Reply(status=int(result["status"]), url=str(result.get("url") or url), text=result.get("text") or "",
                      headers=headers)
+
+    def drop_cookie(self, name: str) -> bool:
+        from .browser import clear_browser_cookie
+        return clear_browser_cookie(self.shop.context, name, self.base_url)
 
     def close(self):
         if self._tab is not None:
@@ -666,20 +745,34 @@ class OyunforApi:
         cart = cart or self.cart()
         removed = 0
         replies: List[str] = []
-        for _ in range(2):
+        last_detail = ""
+        for attempt in range(2):
             left = [item for item in cart.items if item.product_id != str(keep)]
             if not left:
                 return removed
             for item in left:
                 ok, message = self.remove(item.key, item.product_type)
+                last_detail = f"{item.key}({item.product_type})→{'OK' if ok else 'FAIL'}:{message or '-'}"
                 if ok:
                     removed += 1
                 elif message and message not in replies:
                     replies.append(message)
             cart = self.cart()
+            still = [item for item in cart.items if item.product_id != str(keep)]
+            if not still:
+                return removed
+            # 第一轮删完还在且要整车清空：清掉本地可能残留的 InBasket Cookie（如旧版存到主域的）再核对一次
+            if attempt == 0 and not keep:
+                drop = getattr(self.transport, "drop_cookie", None)
+                if callable(drop) and drop("InBasket"):
+                    self.log("检测到残留的 InBasket Cookie，已清理并重新核对购物车")
+                    cart = self.cart()
+                    if not cart.items:
+                        return removed
         left = [item for item in cart.items if item.product_id != str(keep)]
         if left:
             names = "、".join(item.name or item.key for item in left)
+            self.log(f"清空购物车核对失败：剩余 {names}；最后一次删除接口：{last_detail}")
             raise SiteError(f"购物车里的 {names} 删不掉" + (f"（网站回复：{'；'.join(replies)}）" if replies else ""),
                             "clear")
         return removed

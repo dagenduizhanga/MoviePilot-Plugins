@@ -907,6 +907,13 @@ class OyunforShop:
                 self.page.goto(target, wait_until="domcontentloaded", timeout=self.nav_timeout * 1000)
             except Exception as err:
                 self.note(f"打开 {what or target} 时出现异常（继续）：{str(err)[:160]}")
+                cur = ""
+                try:
+                    cur = self.page.url or ""
+                except Exception:  # noqa
+                    pass
+                if not cur or cur.startswith("about:"):
+                    raise FlowError("site_error", f"打不开{what or '页面'}：{str(err)[:160]}")
             passed, reason = self.wait_challenge(self.nav_timeout)
             if not passed:
                 self.snap("challenge")
