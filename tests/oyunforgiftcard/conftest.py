@@ -28,6 +28,10 @@ sys.path.insert(0, str(HERE))
 
 import mock_oyunfor  # noqa: E402
 
+if (HOST / "app" / "testing" / "bootstrap.py").exists():
+    from app.testing.bootstrap import ensure_sites_stub
+    ensure_sites_stub()
+
 PORT = 18766
 URL = f"http://127.0.0.1:{PORT}"
 CARD = {"card_number": "4242424242424242", "card_holder": "TEST USER", "card_expiry": "12/30", "card_cvv": "123"}
@@ -38,31 +42,35 @@ COOKIE = "oyf_session=VALID"
 def oyun_server():
     srv = mock_oyunfor.start_background(PORT)
     yield srv
+    Site.client.close()
     srv.shutdown()
+    srv.server_close()
 
 
 class Site:
     url = URL
+    client = requests.Session()
+    client.trust_env = False
 
     @staticmethod
     def set(**kwargs):
-        requests.get(f"{URL}/__admin/set", params=kwargs, timeout=5)
+        Site.client.get(f"{URL}/__admin/set", params=kwargs, timeout=5).raise_for_status()
 
     @staticmethod
     def state():
-        return requests.get(f"{URL}/__admin/state", timeout=5).json()
+        return Site.client.get(f"{URL}/__admin/state", timeout=5).json()
 
     @staticmethod
     def reset():
-        requests.get(f"{URL}/__admin/reset", timeout=5)
+        Site.client.get(f"{URL}/__admin/reset", timeout=5).raise_for_status()
 
     @staticmethod
     def binance_pay(order):
-        requests.get(f"{URL}/__admin/binance_pay", params={"order": order}, timeout=5)
+        Site.client.get(f"{URL}/__admin/binance_pay", params={"order": order}, timeout=5).raise_for_status()
 
     @staticmethod
     def approve(order):
-        requests.get(f"{URL}/__admin/approve", params={"order": order}, timeout=5)
+        Site.client.get(f"{URL}/__admin/approve", params={"order": order}, timeout=5).raise_for_status()
 
     @classmethod
     def posts(cls, path):
@@ -76,7 +84,7 @@ def make_config(**overrides):
         "pay_mode": "balance", "pay_timeout": 15,
         "max_total": 2000, "daily_limit": 0, "verify_timeout": 120,
         "cron": "", "use_proxy": False, "proxy_url": "", "nav_timeout": 30,
-        "headless": False, "clear_cart": True, "show_code": True, "keep_runs": 100,
+        "headless": True, "clear_cart": True, "show_code": True, "keep_runs": 100,
         "selectors": "", "history_days": 180,
     }
     config.update(overrides)
@@ -104,7 +112,7 @@ def browser_env(monkeypatch):
 
 def reset_plugin_data(instance):
     for key in ("history", "known_codes", "known_fp", "account", "last_screenshot", "state_hash", "vault",
-                "vault_meta"):
+                "vault_meta", "catalog"):
         instance.del_data(key)
     data_path = instance.get_data_path()
     for name in ("storage_state.json", "session.enc"):
@@ -138,7 +146,9 @@ def oyun(site, monkeypatch):
     set_secrets(instance, cookie=COOKIE)
     yield instance
     instance.stop_warmup()
-    wait_idle(instance, 60)
+    if instance._job:
+        instance.cancel_job()
+    assert wait_idle(instance, 60), "测试结束时，任务未正常退出"
 
 
 def wait_idle(instance, timeout=120):

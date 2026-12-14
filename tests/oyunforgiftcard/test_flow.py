@@ -28,6 +28,60 @@ def added(site):
 
 
 # ---------------------------------------------------------------- 余额
+def test_history_write_failure_still_notifies_and_counts_once(oyun, site, monkeypatch):
+    oyun.init_plugin(make_config(daily_limit=1, notify=False))
+    original = oyun.save_data
+
+    def fail_history(key, value):
+        if key == "history":
+            raise OSError("storage unavailable")
+        return original(key, value)
+
+    monkeypatch.setattr(oyun, "save_data", fail_history)
+    assert oyun.start_purchase()[0] and wait_idle(oyun)
+    assert "购买成功" in oyun.messages[-1]["title"]
+    assert "暂未写入" in oyun.messages[-1]["text"]
+    assert "X01001QZ1ABCDEFG" in oyun.messages[-1]["text"]
+    assert "X01001QZ1ABCDEFG" not in str(oyun._history())
+    assert not oyun.start_purchase()[0]
+    assert len(site.posts("/orders/siparisTamamla")) == 1
+    monkeypatch.setattr(oyun, "save_data", original)
+    assert run(oyun, force_dry=True)["code"] == "dry_run"
+    assert [h["code"] for h in oyun.get_data("history")] == ["success", "dry_run"]
+    assert oyun.today_spent_count() == 1 and not oyun._pending_history
+
+
+def test_code_encryption_failure_does_not_store_plaintext(oyun, site, monkeypatch):
+    oyun.init_plugin(make_config(show_code=False, notify=False))
+    encrypt = oyun._vault.encrypt
+
+    def fail_codes(value, purpose):
+        if purpose == "codes":
+            raise OSError("encryption unavailable")
+        return encrypt(value, purpose=purpose)
+
+    monkeypatch.setattr(oyun._vault, "encrypt", fail_codes)
+    record = run(oyun)
+    assert record["code"] == "success" and not record["codes_enc"]
+    assert "加密失败" in oyun.messages[-1]["text"]
+    assert "X01001QZ1ABCDEFG" not in str(record) + str(oyun.messages)
+
+
+def test_failed_thread_start_never_leaves_plugin_busy(oyun, monkeypatch):
+    import threading
+
+    def fail_start(_thread):
+        raise RuntimeError("cannot start another thread")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", fail_start)
+        assert not oyun.start_purchase()[0]
+        assert not oyun.start_check()[0]
+        oyun.start_warmup(None)
+        assert not oyun._job and not oyun._warm and not oyun._lock.locked()
+    assert run(oyun, force_dry=True)["code"] == "dry_run"
+
+
 def test_dry_run_balance_stops_before_paying(oyun, site):
     oyun.init_plugin(make_config(dry_run=True))
     record = run(oyun)
@@ -61,6 +115,31 @@ def test_balance_purchase_reveals_code_on_success_page(oyun, site):
     assert final.get("save_history") is False
     # 必须真的调用了下单接口
     assert len(site.posts("/orders/siparisTamamla")) == 1
+
+
+@pytest.mark.parametrize("fault", ["disconnect", "redirect", "add_disconnect"])
+def test_browser_post_does_not_replay_after_charge(oyun, site, monkeypatch, fault):
+    """关闭直连时，同样用真实浏览器验证响应丢失后只查单。"""
+    from .conftest import mock_oyunfor
+
+    original = mock_oyunfor.Handler.send_json
+    order = "/orders/siparisTamamla"
+    target = "/basket/addBasket" if fault == "add_disconnect" else order
+
+    def lose_reply(handler, data, status=200):
+        if handler.path != target:
+            return original(handler, data, status)
+        if fault.endswith("disconnect"):
+            handler.close_connection = True
+        else:
+            handler.send_html("redirect", 307, {"Location": order})
+
+    monkeypatch.setattr(mock_oyunfor.Handler, "send_json", lose_reply)
+    oyun.init_plugin(make_config(direct=False))
+    record = run(oyun)
+    assert len(site.posts(order)) == 1 and len(added(site)) == 1
+    assert record["code"] == "success" and codes_of(oyun, record) == ["X01001QZ1ABCDEFG"]
+    assert site.state()["balance"] == 1237.5
 
 
 def test_codes_from_newest_order_not_old_ones(oyun, site):
@@ -280,6 +359,9 @@ def test_buy_command_arguments(oyun):
     assert oyun.parse_buy_args(f"{url} 1") == (None, url, 1, False, "")
     assert oyun.parse_buy_args("250 99")[4]
     assert oyun.parse_buy_args("abc")[4]
+    assert oyun.parse_buy_args("250") == (250, "", 1, False, "")
+    for invalid in ("0", "250 0", "250 x0", "250 x2 x5", "250 2 x3"):
+        assert oyun.parse_buy_args(invalid)[4], invalid
 
 
 def test_buy_command_event_replies_to_sender(oyun, site):
@@ -318,7 +400,8 @@ def test_page_and_form_render(oyun, site):
     run(oyun)
     text = json.dumps(oyun.get_page(), ensure_ascii=False)
     assert "X01001QZ1ABCDEFG" in text and "购买成功" in text
-    assert "data:image/jpeg;base64," in text
+    assert "耗时(秒)" in text and "购买前余额" in text
+    assert "data:image/jpeg;base64," not in text  # 已走直连，未启动浏览器
 
 
 @pytest.mark.skipif(not os.environ.get("TEST_CHROMIUM"), reason="需要本机 Chromium 充当 CloakBrowser 内核")
@@ -657,6 +740,158 @@ def test_bot_expired_or_bad_buy_button_does_not_buy(oyun, site):
     assert not added(site)
 
 
+def test_confirm_only_once_for_correct_user_quantity_and_mode(oyun, site):
+    oyun.handle_button(_button("pick:250:1"))
+    buttons = _callbacks(oyun.messages[-1])
+    go = next(c for c in buttons if c.startswith("buy:"))
+    dry = next(c for c in buttons if c.startswith("dry:"))
+    assert len(f"[PLUGIN]OyunforGiftCard|{go}".encode()) <= 64
+    oyun.handle_button(_button(go, userid="99"))
+    oyun.handle_button(_button(go.replace(":1:", ":2:")))
+    oyun.handle_button(_button(go.replace(":250:", ":500:")))
+    assert not oyun.get_data("history") and not added(site)
+    oyun.handle_button(_button(go))
+    assert wait_idle(oyun, 30)
+    oyun.handle_button(_button(go))
+    oyun.handle_button(_button(dry))
+    assert wait_idle(oyun, 30)
+    assert len(oyun.get_data("history")) == 1
+    assert len(site.posts("/orders/siparisTamamla")) == 1 and len(added(site)) == 1
+    assert oyun.get_data("history")[0]["elapsed"] >= 0
+
+
+def test_confirmation_cannot_be_consumed_concurrently(oyun):
+    from concurrent.futures import ThreadPoolExecutor
+    reply = {"channel": "Telegram", "userid": "42"}
+    stamp = oyun._issue_confirmation(reply, 250, 1)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        attempts = list(pool.map(lambda _: oyun._consume_confirmation(reply, stamp, "buy", 250, 1), range(32)))
+    assert sum(attempts) == 1
+    stamp = oyun._issue_confirmation(reply, 250, 1)
+    oyun.init_plugin(make_config(pay_mode="card"))
+    assert not oyun._consume_confirmation(reply, stamp, "buy", 250, 1)
+
+
+def test_cancel_warmup_keeps_cart_and_rejects_stale_confirmation(oyun, site):
+    site.set(cart="100")
+    oyun.handle_button(_button("pick:250:1"))
+    go = next(c for c in _callbacks(oyun.messages[-1]) if c.startswith("buy:"))
+    until = time.monotonic() + 10
+    while not site.state()["log"] and time.monotonic() < until:
+        time.sleep(0.05)
+    assert site.state()["log"] and "预热" in oyun.start_check()[1]
+    oyun.handle_button(_button("nobuy"))
+    assert wait_idle(oyun, 15)
+    oyun.handle_button(_button(go))
+    assert not oyun._job and not oyun.get_data("history")
+    assert site.state()["cart"] == [{"product": "100", "qty": 1}]
+    assert all(item["method"] == "GET" for item in site.state()["log"])
+
+
+def test_status_shows_progress_without_second_task(oyun, site):
+    from app.plugins.oyunforgiftcard import _Job
+    reply = {"channel": "Telegram", "userid": "42"}
+    job = _Job("purchase", "命令", reply)
+    job.waiting = "otp"
+    oyun._job = job
+    try:
+        ok, current = oyun.start_check(reply)
+        assert ok and "银行卡验证" in current and "秒" in current
+        ok, outsider = oyun.start_check(dict(reply, userid="2"))
+        assert not ok and "银行卡验证" not in outsider
+        assert oyun._job is job and not site.state()["log"]
+    finally:
+        oyun._job = None
+
+
+def test_status_reminds_user_of_incomplete_purchase_without_code(oyun, site):
+    oyun.init_plugin(make_config(daily_limit=3))
+    oyun.save_data("history", [
+        {"date": oyun._now_str(), "code": "partial", "status": "已付款·部分取码", "codes": [OLD_CODE]},
+        {"date": oyun._now_str(), "code": "dry_run", "dry_run": True},
+    ])
+    assert oyun.start_check({"userid": "42", "source": "tg1"})[0] and wait_idle(oyun, 30)
+    response = oyun.messages[-1]
+    assert "1/3" in response["text"] and "部分取码" in response["text"]
+    assert "/profil/aldiklarim" in response["text"] and OLD_CODE not in str(response)
+    assert response["source"] == "tg1"
+    assert not any(entry["method"] == "POST" for entry in site.state()["log"])
+
+
+def test_only_originating_conversation_controls_chat_purchase(oyun, site):
+    from app.plugins.oyunforgiftcard import _Job, _PluginInteraction
+
+    reply = {"channel": "Telegram", "userid": "42", "source": "tg1"}
+    job = _Job("purchase", "命令", reply)
+    job.waiting = "otp"
+    oyun._job = job
+    try:
+        oyun.handle_button(_button("cancel", userid="9", source="tg1"))
+        oyun.handle_button(_button("approved", source="tg2"))
+        oyun.handle_button(_button("plugin_input|code", source="tg2", input_text="000000"))
+        oyun.handle_command(Event(EventType.PluginAction, {"action": "oyunforgiftcard_code", "user": "9",
+                            "channel": "Telegram", "source": "tg1", "arg_str": "000000"}))
+        assert not job.cancel.is_set() and job.inbox.empty()
+        oyun.handle_button(_button("approved", source="tg1"))
+        assert job.inbox.get_nowait() == "ok"
+        _PluginInteraction(oyun, job).interaction_done()
+        assert not job.waiting
+        assert not site.state()["log"]
+    finally:
+        oyun._job = None
+
+
+def test_confirmation_shows_separate_face_value_and_cached_price(oyun, site):
+    oyun._save_catalog([{"id": "10160", "name": "250 TL App Store Card", "type": "1", "price": "262.50"}])
+    oyun.handle_button(_button("pick:250:2"))
+    text = oyun.messages[-1]["text"]
+    assert "面额合计 500 TL" in text and "参考总价 525.00 TL" in text and "购物车为准" in text
+    oyun.handle_button(_button("nobuy"))
+    assert wait_idle(oyun, 20)
+    assert not site.posts("/basket/addBasket")
+
+
+def test_unsafe_product_link_is_rejected_before_cart_access(oyun, site):
+    for url in ("https://other.example/x", "https://www.oyunfor.com@other.example/x", "http://[", "//other.example"):
+        assert not oyun.start_purchase(product_url=url)[0]
+    assert not site.state()["log"]
+    record = run(oyun, product_url=f"{site.url}{CATEGORY}?tracking=sample-secret", force_dry=True)
+    assert record["code"] == "dry_run" and "sample-secret" not in str(record) + str(oyun.messages)
+
+
+def test_stale_price_stops_and_only_invalidates_affected_item(oyun, site):
+    _real_listing(site)
+    oyun._save_catalog([{"id": "10160", "name": "250 TL App Store Card", "type": "1", "price": "250.00"},
+                        {"id": "10159", "name": "100 TL App Store Card", "type": "1", "price": "102.50"}])
+    result = run(oyun, amount=250)
+    assert result["code"] == "failed" and "262.50" in result["message"]
+    assert 250 not in oyun._catalog_table() and 100 in oyun._catalog_table()
+    assert not site.posts("/orders/siparisTamamla")
+    assert run(oyun, amount=250, force_dry=True)["total"] == 262.5
+    assert oyun._catalog_table()[250]["price"] == 262.5
+    assert not site.posts("/orders/siparisTamamla")
+
+
+def test_fresh_custom_amount_cache_skips_category(oyun, site):
+    first = run(oyun, amount=375, force_dry=True)
+    assert first["total"] == 375
+    site.reset()
+    second = run(oyun, amount=415)
+    assert second["code"] == "success" and second["total"] == 415
+    assert not [e for e in site.state()["log"] if e["path"] == CATEGORY]
+    assert added(site)[0]["tutar"] == "415.0"
+
+
+def test_catalog_write_failure_does_not_replace_paid_result(oyun, site, monkeypatch):
+    def fail(items):
+        raise OSError("read-only test cache")
+
+    monkeypatch.setattr(oyun, "_save_catalog", fail)
+    record = run(oyun)
+    assert record["code"] == "success" and codes_of(oyun, record) == ["X01001QZ1ABCDEFG"]
+    assert len(site.posts("/orders/siparisTamamla")) == 1
+
+
 def test_verification_message_hides_card(oyun):
     """验证提醒里不再写「如 OKX」，页面摘要里的卡号片段打码"""
     from app.plugins.oyunforgiftcard import _Job
@@ -665,6 +900,13 @@ def test_verification_message_hides_card(oyun):
     text = oyun.messages[-1]["text"]
     assert "OKX" not in text and "533171" not in text and "1307" not in text
     assert "102.50" in text
+
+
+@pytest.mark.parametrize("card", ["533171*****1307", "4242 42** **** 4242", "4242 4242 4242 4242", "**** **** **** 1307"])
+def test_mask_card_keeps_adjacent_amount(oyun, card):
+    from app.plugins.oyunforgiftcard.shop import mask_card_text
+
+    assert mask_card_text(f"TRY 262,50 {card} test") == "TRY 262,50 **** test"
 
 
 def test_bot_buttons_update_the_same_message(oyun, site):
@@ -684,6 +926,11 @@ def test_bot_buttons_update_the_same_message(oyun, site):
     oyun.handle_button(_button("nobuy", **origin))
     assert "不买了" in oyun.messages[-1]["text"] and edited(oyun.messages[-1])
     go = [c for c in _callbacks(confirm) if c.startswith("dry:100:1:")][0]
+    oyun.handle_button(_button(go, **origin))
+    assert "已取消" in oyun.messages[-1]["text"] and not oyun.get_data("history")
+    assert wait_idle(oyun, 15)
+    oyun.handle_button(_button("pick:100:1", **origin))
+    go = [c for c in _callbacks(oyun.messages[-1]) if c.startswith("dry:100:1:")][0]
     oyun.handle_button(_button(go, **origin))
     assert wait_idle(oyun, 120)
     start = [m for m in oyun.messages if "开始" in m["title"]][-1]
@@ -798,7 +1045,7 @@ def _pick_and_buy(oyun, amount, wait=0.0):
 
 def test_quick_buy_learns_ids_then_skips_list_page(oyun, site, monkeypatch):
     """第一次买时从分类页记下各面额的商品编号；之后点面额就预热（直连），点「购买」直接用编号加入购物车，不再打开分类页。
-    余额购买只在查看兑换码时启动一次浏览器（模拟站点的兑换码要点「显示」）"""
+    模拟站点唯一新增的订单详情可以直接取码，不需要启动浏览器。"""
     import app.plugins.oyunforgiftcard as plugin_module
 
     launches = []
@@ -821,7 +1068,7 @@ def test_quick_buy_learns_ids_then_skips_list_page(oyun, site, monkeypatch):
     launches.clear()
     record = _pick_and_buy(oyun, 250, wait=3)
     assert record["code"] == "success", record
-    assert len(launches) == 1, "只有查看兑换码时才启动浏览器"
+    assert not launches, "已识别到新订单详情，不应再启动浏览器"
     gets = [e["path"] for e in site.state()["log"] if e["method"] == "GET"]
     assert CATEGORY not in gets, gets
     assert site.posts("/basket/addBasket")

@@ -13,8 +13,8 @@ Oyunfor 网站接口：和网站自己页面上的脚本发的请求一模一样
 
 网站每次请求都会换新的 csrf_token，这里每次都用最新的。
 两种发请求的方式，接口完全一样：
-  - HttpTransport：直接发 HTTP（优先 curl_cffi 模拟 Chrome），不用启动浏览器，几秒完成；
-  - PageTransport：在已经打开的浏览器页面里用 fetch 发（遇到 Cloudflare 质询、需要登录、银行卡付款时用）。
+  - HttpTransport：优先用 curl_cffi 直接发 HTTP，无需启动浏览器。
+  - PageTransport：使用浏览器会话。查询在页面中执行，加购和下单使用共享 Cookie 的请求上下文，禁止自动重试。
 
 本模块不依赖 MoviePilot，便于单独测试。
 """
@@ -44,6 +44,14 @@ CHALLENGE_MARKERS = ("_cf_chl_opt", "challenge-platform", "cf-challenge", "<titl
 # 如果把 InBasket 错存到 .oyunfor.com，删购物车时服务器发「InBasket=deleted; path=/」（主机域）删不掉它，旧商品永远清不掉。
 WILDCARD_COOKIES = frozenset({"cf_clearance", "__cf_bm", "_cfuvid"})
 HOST_ONLY_COOKIES = frozenset({"inbasket", "phpsessid", "__ga_sc"})
+SINGLE_POST_PATHS = frozenset({"/basket/addBasket", "/orders/siparisTamamla"})
+
+
+def _post_headers(base_url: str) -> Dict[str, str]:
+    return {"X-Requested-With": "XMLHttpRequest", "Origin": base_url,
+            "Referer": base_url + OYUNFOR_CART_PATH,
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"}
 
 
 def cookie_domain(host: str) -> str:
@@ -145,7 +153,8 @@ class CartItem:
     product_type: str
     name: str = ""
     price: Optional[float] = None   # 单价
-    qty: int = 1
+    # 购物车页面缺少有效数量时不能猜成 1 张
+    qty: int = 0
 
 
 @dataclass
@@ -198,6 +207,16 @@ class OrderReply:
     raw: Any = None
 
 
+@dataclass
+class OrderPage:
+    """单次读取的已购商品。下单前后的快照只在本次任务内存中存在。"""
+    url: str
+    codes: List[str]
+    details: List[str] = field(default_factory=list)
+    reveal_count: int = 0
+    csrf: str = ""
+
+
 # ---------------------------------------------------------------- HTML 解析
 class _Collector(HTMLParser):
     """
@@ -215,10 +234,12 @@ class _Collector(HTMLParser):
         self._skip = 0
 
     def handle_starttag(self, tag, attrs):
-        data = {k.lower(): (v if v is not None else "") for k, v in attrs}
-        self.tags.append((tag, data))
         if tag in ("script", "style", "noscript", "template"):
             self._skip += 1
+        if self._skip:
+            return
+        data = {k.lower(): (v if v is not None else "") for k, v in attrs}
+        self.tags.append((tag, data))
         classes = set((data.get("class") or "").split())
         for name in self.capture & classes:
             self._open.append((tag, name, []))
@@ -226,6 +247,9 @@ class _Collector(HTMLParser):
     def handle_endtag(self, tag):
         if tag in ("script", "style", "noscript", "template") and self._skip:
             self._skip -= 1
+            return
+        if self._skip:
+            return
         if self._open and self._open[-1][0] == tag:
             _, name, parts = self._open.pop()
             self.captured.setdefault(name, []).append(" ".join(parts).strip())
@@ -250,7 +274,7 @@ def _classes(attrs: Dict[str, str]) -> set:
 
 
 def _money(text: Optional[str]) -> Optional[float]:
-    match = re.search(r"\d[\d.,]*", text or "")
+    match = re.search(r"-?\d[\d.,]*", text or "")
     return parse_number(match.group(0)) if match else None
 
 
@@ -310,10 +334,9 @@ def parse_cart_html(html: str, url: str = "") -> Cart:
                             price=parse_number(_attr(attrs, "data-productprice")) if _attr(attrs, "data-productprice") else None)
             (rows if "removeBasket" in classes else mini).setdefault(key, item)
         if key and tag == "input" and ("adetonChange" in classes or "adetonChange2" in classes or "qty" in classes):
-            try:
-                qty[key] = int(re.sub(r"\D", "", attrs.get("value") or "") or 0)
-            except ValueError:
-                pass
+            raw = (attrs.get("value") or "").strip()
+            value = int(raw) if re.fullmatch(r"[0-9]{1,6}", raw) else 0
+            qty[key] = value if qty.get(key, value) == value else 0
         if "dfiyat" in classes and attrs.get("data-id"):
             value = parse_number(attrs.get("data-fiyat") or "")
             if value is not None:
@@ -331,8 +354,7 @@ def parse_cart_html(html: str, url: str = "") -> Cart:
             cart.needs_input = True
     items = rows or mini
     for key, item in items.items():
-        if key in qty and qty[key] > 0:
-            item.qty = qty[key]
+        item.qty = qty.get(key, 0)
         if item.price is None and key in prices:
             item.price = prices[key]
         cart.items.append(item)
@@ -413,11 +435,47 @@ def find_custom_item(items: Iterable[Dict[str, Any]], amount: int) -> Optional[D
     return None
 
 
+ORDER_DETAIL_RE = re.compile(r"/(?:hesabim/siparis|profil/(?:aldiklarim|siparis-detay)|orders)/[0-9]{1,20}/?")
+
+
+def parse_order_page(html: str, url: str, custom: Optional[str] = None) -> OrderPage:
+    """一次解析兑换码、显示按钮、订单详情及轮换后的令牌，不执行页面脚本。"""
+    collector = _Collector()
+    collector.feed(html or "")
+    collector.close()
+    source = urlparse(url)
+    text = collector.text()
+    values = []
+    details = []
+    csrf = ""
+    for tag, attrs in collector.tags:
+        if tag == "meta" and attrs.get("name") == "csrf_token":
+            csrf = attrs.get("content") or ""
+        if tag == "input" and attrs.get("type", "").lower() not in ("password", "hidden"):
+            value = attrs.get("value", "")
+            if 8 <= len(value) <= 80:
+                values.append(value)
+        if tag != "a" or not attrs.get("href"):
+            continue
+        try:
+            link = urlparse(urljoin(url, attrs["href"]))
+        except ValueError:
+            continue
+        # 只接受同源、已知详情路径和纯数字订单号，绝不把页面上任意链接变成请求。
+        if ((source.scheme, source.netloc) != (link.scheme, link.netloc)
+                or link.query or link.params or not ORDER_DETAIL_RE.fullmatch(link.path)):
+            continue
+        path = link.path.rstrip("/")
+        if path not in details:
+            details.append(path)
+    codes = extract_codes(text + "\n" + "\n".join(values), custom)
+    reveal_count = len(re.findall(r"\b(?:kod(?:u|lari)? (?:goster|gor)|epin(?:i)? goster|show (?:pin|code)|reveal)\b",
+                                  fold(text)))
+    return OrderPage(url, codes, details, reveal_count, csrf)
+
+
 def page_codes(html: str, custom: Optional[str] = None) -> List[str]:
-    """页面上的兑换码：可见文字 + 输入框里的值（不扫脚本，免得把脚本里的随机串当成兑换码）"""
-    text = html_to_text(html)
-    values = re.findall(r"<input\b[^>]*\bvalue=[\"']([^\"']{8,80})[\"']", html or "", re.I)
-    return extract_codes(text + "\n" + "\n".join(values), custom)
+    return parse_order_page(html, "", custom).codes
 
 
 def sanitize_page(html: str) -> str:
@@ -443,8 +501,10 @@ class HttpTransport:
         self.engine = "requests"
         session = None
         try:
+            from curl_cffi import CurlOpt  # type: ignore
             from curl_cffi import requests as curl_requests  # type: ignore
             session = curl_requests.Session(impersonate="chrome")
+            self._fresh_connect = CurlOpt.FRESH_CONNECT
             self.engine = "curl_cffi"
         except Exception:  # noqa
             import requests  # type: ignore
@@ -478,22 +538,27 @@ class HttpTransport:
 
     def _request(self, method: str, path: str, data: Optional[Dict[str, Any]] = None) -> Reply:
         url = path if path.startswith("http") else urljoin(self.base_url + "/", path.lstrip("/"))
-        headers = {}
-        if method == "POST":
-            headers.update({"X-Requested-With": "XMLHttpRequest", "Origin": self.base_url,
-                            "Referer": self.base_url + OYUNFOR_CART_PATH,
-                            "Accept": "application/json, text/javascript, */*; q=0.01",
-                            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"})
-        else:
-            headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        headers = _post_headers(self.base_url) if method == "POST" else {
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"}
         try:
             if method == "POST":
-                resp = self.session.post(url, data=urlencode(data or {}), headers=headers, timeout=self.timeout,
-                                         allow_redirects=True)
+                # 在重用连接上收不到任何响应时，libcurl 可能在应用层返回错误前自行重发 POST。
+                # 加购和下单使用新连接，仍共享 Cookie。读请求继续复用连接，提交不跟随 307/308。
+                fresh = self.engine == "curl_cffi" and urlparse(url).path in SINGLE_POST_PATHS
+                if fresh:
+                    previous = self.session.curl_options
+                    self.session.curl_options = {**(previous or {}), self._fresh_connect: 1}
+                try:
+                    resp = self.session.post(url, data=urlencode(data or {}), headers=headers,
+                                             timeout=self.timeout, allow_redirects=False)
+                finally:
+                    if fresh:
+                        self.session.curl_options = previous
             else:
                 resp = self.session.get(url, headers=headers, timeout=self.timeout, allow_redirects=True)
         except Exception as err:  # noqa
-            raise TransportError(f"{type(err).__name__}: {str(err)[:160]}")
+            # 连接异常原文可能包含代理凭据或带令牌的 URL。
+            raise TransportError(f"网络连接异常（{type(err).__name__}）") from err
         return Reply(status=int(resp.status_code), url=str(resp.url), text=resp.text or "",
                      headers={k.lower(): v for k, v in resp.headers.items()})
 
@@ -538,28 +603,34 @@ class HttpTransport:
 
 
 JS_FETCH = r"""
-async ([url, method, body]) => {
+async ([url, method, body, timeout]) => {
     // 网站给 /sepetim 和 /profil/aldiklarim 返回了 Cache-Control: public, max-age=60，
     // 必须用 cache: 'no-store'，否则删/加购物车或查新兑换码后会一直读到浏览器 60 秒内的旧缓存。
-    const opts = {method, credentials: 'same-origin', redirect: 'follow', cache: 'no-store', headers: {}};
+    const controller = new AbortController();
+    const opts = {method, credentials: 'same-origin', redirect: method === 'POST' ? 'error' : 'follow',
+                  cache: 'no-store', headers: {}, signal: controller.signal};
     if (method === 'POST') {
         opts.headers['X-Requested-With'] = 'XMLHttpRequest';
         opts.headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
         opts.body = body || '';
     }
+    const timer = setTimeout(() => controller.abort(), timeout);
     try {
         const r = await fetch(url, opts);
         const text = await r.text();
-        return {status: r.status, url: r.url, text, mitigated: r.headers.get('cf-mitigated') || ''};
+        return {status: r.status, url: r.url, text, mitigated: r.headers.get('cf-mitigated') || '',
+                retry: r.headers.get('retry-after') || ''};
     } catch (e) {
-        return {status: 0, url, text: '', error: String(e).slice(0, 200)};
+        return {status: 0, url, text: '', error: e.name === 'AbortError' ? '浏览器请求超时' : '浏览器请求失败'};
+    } finally {
+        clearTimeout(timer);
     }
 }
 """
 
 
 class PageTransport:
-    """在浏览器里用 fetch 发请求（Cookie、Cloudflare 验证都是浏览器自己的）"""
+    """查询和提交共享浏览器的 Cookie。避免浏览器在连接中断时自动重发加购和下单请求。"""
 
     name = "浏览器"
     engine = "browser"
@@ -586,12 +657,23 @@ class PageTransport:
     def request(self, method: str, path: str, data: Optional[Dict[str, Any]] = None) -> Reply:
         url = path if path.startswith("http") else urljoin(self.base_url + "/", path.lstrip("/"))
         try:
-            result = self._page().evaluate(JS_FETCH, [url, method, urlencode(data or {})])
+            timeout_ms = int(min(self.shop.nav_timeout, 30) * 1000)
+            if method == "POST" and urlparse(url).path in SINGLE_POST_PATHS:
+                # Chromium fetch 可能在已复用的连接无响应关闭时自动补发一次，即使 JS 只调用了一次。
+                # BrowserContext.request 共享该会话 Cookie，可对本次请求明确禁用重发和跳转。
+                response = self.shop.context.request.post(
+                    url, data=urlencode(data or {}), headers=_post_headers(self.base_url),
+                    timeout=timeout_ms, max_redirects=0, max_retries=0, fail_on_status_code=False)
+                try:
+                    return Reply(status=response.status, url=response.url, text=response.text(), headers=response.headers)
+                finally:
+                    response.dispose()
+            result = self._page().evaluate(JS_FETCH, [url, method, urlencode(data or {}), timeout_ms])
         except Exception as err:  # noqa
-            raise TransportError(f"{type(err).__name__}: {str(err)[:160]}")
+            raise TransportError(f"浏览器请求中断（{type(err).__name__}）") from err
         if not isinstance(result, dict) or not result.get("status"):
             raise TransportError(str((result or {}).get("error") or "浏览器里的请求失败"))
-        headers = {"cf-mitigated": result.get("mitigated") or ""}
+        headers = {"cf-mitigated": result.get("mitigated") or "", "retry-after": result.get("retry") or ""}
         return Reply(status=int(result["status"]), url=str(result.get("url") or url), text=result.get("text") or "",
                      headers=headers)
 
@@ -611,7 +693,7 @@ class PageTransport:
 # ---------------------------------------------------------------- 接口
 class OyunforApi:
     # 打开页面时网站返回 5xx（Cloudflare 520 等）：等这么久再试（秒）
-    RETRY_WAITS = (5, 15, 30)
+    RETRY_WAITS = (1, 3, 6)
 
     def __init__(self, transport: Any, log: Callable[[str], None] = print, overrides: Optional[Dict[str, Any]] = None,
                  retry_scale: float = 1.0):
@@ -634,30 +716,49 @@ class OyunforApi:
         return str(value) if isinstance(value, str) and value else default
 
     def _send(self, method: str, path: str, data: Optional[Dict[str, Any]] = None) -> Reply:
+        origin = urlparse(self.transport.base_url)
+        try:
+            target = urlparse(urljoin(self.transport.base_url + "/", path))
+        except ValueError as err:
+            raise SiteError("无法识别 Oyunfor 链接") from err
+        if (target.scheme, target.netloc) != (origin.scheme, origin.netloc) or "\\" in path:
+            raise SiteError("只支持当前 Oyunfor 站点的链接")
         waits = self.RETRY_WAITS if method == "GET" else ()
         for attempt in range(len(waits) + 1):
             reply = self.transport.request(method, path, data)
+            final = urlparse(reply.url)
+            if (final.scheme, final.netloc) != (origin.scheme, origin.netloc):
+                raise SiteError("Oyunfor 页面跳转到了站外，已停止")
             if is_challenge(reply.status, reply.text, reply.headers):
-                raise ChallengeError(f"{self.transport.name}请求 {path} 被 Cloudflare 质询拦截（HTTP {reply.status}）")
-            if reply.status < 500 or method != "GET":
+                raise ChallengeError(f"{self.transport.name}请求 {target.path} 被 Cloudflare 质询拦截（HTTP {reply.status}）")
+            if method != "GET":
+                return reply
+            if reply.status == 429:
+                raise SiteDownError("Oyunfor 请求过于频繁（HTTP 429），请稍后再试")
+            if reply.status < 500:
                 return reply
             if attempt < len(waits):
                 wait = waits[attempt]
-                self.log(f"打开 {path} 时 Oyunfor 网站返回错误 {reply.status}（网站暂时出错），{wait} 秒后重试")
+                retry_after = reply.headers.get("retry-after", "").strip()
+                if retry_after:
+                    if not re.fullmatch(r"[0-9]{1,2}", retry_after) or int(retry_after) > 10:
+                        raise SiteDownError(f"Oyunfor 暂时不可用（HTTP {reply.status}），请稍后再试")
+                    wait = max(wait, int(retry_after))
+                self.log(f"打开 {target.path} 时 Oyunfor 网站返回错误 {reply.status}（网站暂时出错），{wait} 秒后重试")
                 self.sleep(wait * min(1.0, max(self.retry_scale, 0.02)))
-        raise SiteDownError(f"Oyunfor 网站暂时出错（错误 {reply.status}，打开 {path} 时出现），重试 {len(waits)} 次仍不行。"
+        raise SiteDownError(f"Oyunfor 网站暂时出错（错误 {reply.status}，打开 {target.path} 时出现），重试 {len(waits)} 次仍不行。"
                             "这是网站那边的问题，稍后再试即可")
 
     def _json(self, path: str, data: Dict[str, Any]) -> Any:
         reply = self._send("POST", path, data)
-        if reply.status >= 500:
-            raise TransportError(f"网站出错（HTTP {reply.status}）")
+        if not 200 <= reply.status < 300:
+            raise TransportError(f"网站提交未得到正常响应（HTTP {reply.status}）")
         if LOGIN_PATH_RE.search(urlparse(reply.url).path or ""):
             raise SiteError("需要登录", "login_required")
         try:
             body = json.loads(reply.text)
         except ValueError:
-            raise SiteError(f"网站返回的不是 JSON（HTTP {reply.status}）：{html_to_text(reply.text)[:80]}")
+            raise SiteError(f"网站返回的不是 JSON（HTTP {reply.status}）")
         if isinstance(body, dict) and body.get("csrf_token"):
             self.csrf = str(body["csrf_token"])
         return body
@@ -669,9 +770,10 @@ class OyunforApi:
         self.pages["cart"] = reply.text
         if LOGIN_PATH_RE.search(urlparse(reply.url).path or ""):
             return Cart(logged_in=False, url=reply.url)
+        if not 200 <= reply.status < 300:
+            raise SiteError(f"打开购物车失败（HTTP {reply.status}）")
         cart = parse_cart_html(reply.text, reply.url)
-        if cart.csrf:
-            self.csrf = cart.csrf
+        self.csrf = cart.csrf
         return cart
 
     def catalog(self, path: str = "") -> List[Dict[str, Any]]:
@@ -682,16 +784,28 @@ class OyunforApi:
             raise SiteError(f"打开商品页失败（HTTP {reply.status}）")
         return parse_catalog_html(reply.text)
 
-    def purchased(self) -> Tuple[List[str], str]:
-        """已购商品页上的兑换码（按页面顺序）"""
-        path = self._path("orders_url", OYUNFOR_ORDERS_PATH)
+    def orders(self, detail: str = "") -> OrderPage:
+        """只读取本次订单列表，或从列表里识别出的本站订单详情。"""
+        if detail and not ORDER_DETAIL_RE.fullmatch(detail):
+            raise SiteError("订单详情地址无效")
+        path = detail or self._path("orders_url", OYUNFOR_ORDERS_PATH)
         reply = self._send("GET", path)
-        if LOGIN_PATH_RE.search(urlparse(reply.url).path or ""):
+        target = urlparse(reply.url)
+        if LOGIN_PATH_RE.search(target.path or ""):
             raise SiteError("需要登录", "login_required")
-        if reply.status >= 400:
+        if target.path.strip("/") != urlparse(path).path.strip("/"):
+            raise SiteError("已购商品页发生跳转，无法核对订单")
+        if reply.status != 200 or not reply.text.strip():
             raise SiteError(f"打开已购商品页失败（HTTP {reply.status}）")
-        self.pages["orders"] = reply.text
-        return page_codes(reply.text, self.overrides.get("code_regex")), reply.url
+        self.pages["detail" if detail else "orders"] = reply.text
+        page = parse_order_page(reply.text, reply.url, self.overrides.get("code_regex"))
+        if page.csrf:
+            self.csrf = page.csrf
+        return page
+
+    def purchased(self) -> Tuple[List[str], str]:
+        page = self.orders()
+        return page.codes, page.url
 
     # ------------------------------------------------------------ 购物车
     def add(self, product_id: str, product_type: str = "1", count: int = 1, tutar: str = "0") -> List[Dict[str, Any]]:
@@ -784,16 +898,15 @@ class OyunforApi:
         网络错误（不知道网站收没收到）时抛 TransportError，由调用方去购物车核对，不能直接重试。
         """
         if not self.csrf:
-            self.cart()
+            raise SiteError("缺少下单令牌，已停止")
         body = self._json("orders/siparisTamamla", {"csrf": self.csrf})
         if not isinstance(body, dict):
             return OrderReply(status=None, message="网站返回了看不懂的内容", raw=body)
-        if body.get("tokenref"):
+        # 只认明确拒绝旧令牌的回应。成功、冲突字段及畸形状态一律不重放。
+        raw_status = body.get("status")
+        status = int(raw_status) if type(raw_status) in (str, int) and str(raw_status) in ("0", "1", "2") else None
+        if body.get("tokenref") and ("status" not in body or status == 0):
             return OrderReply(status=None, message="令牌过期", token_error=True, raw=body)
-        try:
-            status = int(body.get("status"))
-        except (TypeError, ValueError):
-            status = None
         return OrderReply(status=status, message=str(body.get("msg") or "").strip(), raw=body)
 
     def close(self):

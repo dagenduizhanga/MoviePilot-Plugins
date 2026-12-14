@@ -41,6 +41,11 @@ def host():
     mp = pytest.MonkeyPatch()
     browser_env(mp)
     from app.core.config import settings
+    from app.helper.sites import SitesHelper
+    if SitesHelper.__module__ == "app.testing.bootstrap":
+        # V2 自带的离线测试替身默认等级为 0。模拟可加载公开插件的普通用户。
+        mp.setattr(SitesHelper, "auth_level", 1)
+    mp.setattr(settings, "PLUGIN_MARKET", "")
     mp.setattr(settings, "API_TOKEN", "test-api-token-0123456789")
     with TestClient(app) as client:
         user = UserOper().get_by_name(name="admin")
@@ -72,7 +77,8 @@ def test_host_loaded_plugin(host):
     client, instance = host
     resp = client.get("/api/v1/plugin/installed")
     assert resp.status_code == 200 and PID in resp.json()
-    assert instance.plugin_version == "1.3.4"
+    manifest = json.loads((Path(__file__).resolve().parents[2] / "package.v2.json").read_text(encoding="utf-8"))
+    assert instance.plugin_version == manifest[PID]["version"]
     assert instance.get_state() is False
 
 

@@ -15,33 +15,37 @@ api = sys.modules["oyunforgiftcard_offline.api"]
 flow = sys.modules["oyunforgiftcard_offline.flow"]
 shop_mod = sys.modules["oyunforgiftcard_offline.shop"]
 
-PORT = 18799
-URL = f"http://127.0.0.1:{PORT}"
+URL = ""
+ADMIN = requests.Session()
+ADMIN.trust_env = False
 
 
 @pytest.fixture(scope="module")
 def mock_site():
+    global URL
     spec = importlib.util.spec_from_file_location("mock_oyunfor_offline", MOCK)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    server = module.start_background(PORT)
-    yield module
-    server.shutdown()
+    server = module.start_background(0)
+    URL = f"http://127.0.0.1:{server.server_port}"
+    try:
+        yield module
+    finally:
+        ADMIN.close()
+        server.shutdown()
+        server.server_close()
 
 
 def admin(path, **params):
-    """模拟站点的管理接口（Windows 本机回环偶尔重置连接：重试）"""
-    for attempt in range(3):
-        try:
-            return requests.get(f"{URL}/__admin/{path}", params=params, timeout=5,
-                                headers={"Connection": "close"})
-        except requests.ConnectionError:
-            if attempt == 2:
-                raise
+    response = ADMIN.get(f"{URL}/__admin/{path}", params=params, timeout=5)
+    response.raise_for_status()
+    return response
 
 
-@pytest.fixture()
-def site(mock_site):
+@pytest.fixture(params=["auto", "requests"])
+def site(mock_site, request, monkeypatch):
+    if request.param == "requests":
+        monkeypatch.setitem(sys.modules, "curl_cffi", None)
     admin("reset")
     return mock_site
 
@@ -63,19 +67,7 @@ def session_for(cookie="VALID"):
 
     def transport():
         http = api.HttpTransport(URL, cookies)
-        http.session.headers["Connection"] = "close"
-        # Windows 本机回环上 http.server 偶尔会被重置连接（和插件无关）：测试里除了下单都重试一次
-        original = http.request
-
-        def request(method, path, data=None):
-            try:
-                return original(method, path, data)
-            except api.TransportError:
-                if "siparisTamamla" in path:
-                    raise
-                return original(method, path, data)
-
-        http.request = request
+        http.session.trust_env = False
         return http
 
     return flow.Session(URL, recorder, http_factory=transport, browser_factory=no_browser)
@@ -87,22 +79,14 @@ def request(**kwargs):
     return shop_mod.PurchaseRequest(**base)
 
 
-RESET_MARKERS = ("10054", "Connection broken", "Connection aborted", "ConnectionReset")
-
-
 def buy(cookie="VALID", setup=None, **kwargs):
-    """
-    跑一次购买。Windows 本机回环上 http.server 偶尔会重置连接（和插件无关；插件会把它当成「网络不确定」
-    老实报告）：碰到就重置模拟站点重跑，最多 3 次。
-    """
-    for attempt in range(3):
-        admin("reset")
-        if setup:
-            set_site(**setup)
-        result = flow.run_purchase(session_for(cookie), request(**kwargs), shop_mod.Interaction())
-        text = result.message + " ".join(result.steps)
-        if not any(marker in text for marker in RESET_MARKERS) or attempt == 2:
-            return result
+    if setup:
+        set_site(**setup)
+    session = session_for(cookie)
+    try:
+        return flow.run_purchase(session, request(**kwargs), shop_mod.Interaction())
+    finally:
+        session.close()
 
 
 def test_cookie_domain():
@@ -113,11 +97,14 @@ def test_cookie_domain():
 
 def test_balance_purchase_over_http(site):
     result = buy(setup={"cart": "100"})
-    # 模拟站点的已购商品页上新码藏在详情页里（要浏览器点「显示」），这里没有浏览器：已下单、没取到码
-    assert result.status == "paid_no_code", result.message
+    # 不启动浏览器，直接读取唯一新增订单的详情，历史订单的码不能混入。
+    assert result.status == "success" and result.codes == ["X01001QZ1ABCDEFG"], result.message
     data = state()
     assert data["balance"] == 1500.0 - 262.5 and data["cart"] == []
     order = data["orders"]["1001"]
+    pages = [item["path"] for item in data["log"] if item["method"] == "GET"]
+    assert pages.count("/profil/aldiklarim") == 2
+    assert pages.count("/hesabim/siparis/1001") == 1 and "/hesabim/siparis/1000" not in pages
     assert order["product"] == "250" and order["method"] == "bakiye"
     posts = [item for item in data["log"] if item["method"] == "POST"]
     paths = [item["path"] for item in posts]
@@ -144,3 +131,63 @@ def test_quantity_and_insufficient_balance_over_http(site):
     result = buy(setup={"balance": "300"}, quantity=2)
     assert result.status == "insufficient" and result.total == 525.0
     assert state()["cart"][0]["qty"] == 2
+
+
+@pytest.mark.parametrize("fault", ["disconnect", "307", "308", "malformed", "503"])
+def test_http_response_lost_after_charge_never_replays_post(site, monkeypatch, fault):
+    """真实 TCP。服务端已经扣过一次模拟余额，返回响应前突然断开，或只返回重定向/错误。"""
+    original = site.Handler.send_json
+    order = "/orders/siparisTamamla"
+
+    def lose_reply(handler, data, status=200):
+        if handler.path != order:
+            return original(handler, data, status)
+        if fault == "disconnect":
+            handler.close_connection = True
+        elif fault == "malformed":
+            handler.send_html("not JSON")
+        else:
+            handler.send_html("unavailable", int(fault), {"Location": order})
+
+    monkeypatch.setattr(site.Handler, "send_json", lose_reply)
+    result = buy()
+    data = state()
+    posts = [e["path"] for e in data["log"] if e["method"] == "POST"]
+    assert posts.count(order) == 1
+    assert data["balance"] == 1500.0 - 262.5 and len(data["orders"]) == 2
+    assert result.status == "success" and result.codes == ["X01001QZ1ABCDEFG"]
+
+
+def test_drop_before_order_is_processed_stops_at_unknown(site, monkeypatch):
+    order = "/orders/siparisTamamla"
+    original = site.Handler.do_POST
+    attempts = []
+
+    def drop(handler):
+        if handler.path != order:
+            return original(handler)
+        attempts.append(handler.form())
+        handler.close_connection = True
+
+    monkeypatch.setattr(site.Handler, "do_POST", drop)
+    result = buy()
+    assert len(attempts) == 1
+    assert result.status == "unknown" and not result.codes
+    assert state()["balance"] == 1500.0 and len(state()["orders"]) == 1
+
+
+def test_real_disconnect_after_adding_cart_item_is_recovered_without_repost(site, monkeypatch):
+    original = site.Handler.send_json
+
+    def drop_after_add(handler, data, status=200):
+        if handler.path == "/basket/addBasket":
+            handler.close_connection = True
+            return
+        return original(handler, data, status)
+
+    monkeypatch.setattr(site.Handler, "send_json", drop_after_add)
+    result = buy()
+    data = state()
+    posts = [e["path"] for e in data["log"] if e["method"] == "POST"]
+    assert posts == ["/basket/addBasket", "/orders/siparisTamamla"]
+    assert data["orders"]["1001"]["qty"] == 1 and result.status == "success"

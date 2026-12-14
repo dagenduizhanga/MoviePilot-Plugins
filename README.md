@@ -7,7 +7,7 @@
 | 插件 | 说明 |
 | --- | --- |
 | [NodeSeek签到（过盾版）](plugins.v2/nodeseekcheckin/README.md) | NodeSeek 每日签到，直连被 Cloudflare 拦截时自动用 MoviePilot 内置浏览器过盾后再签到 |
-| [Oyunfor 礼品卡购买](plugins.v2/oyunforgiftcard/README.md) | 在 oyunfor.com 自动购买 App Store 礼品卡（TL）：直接调用网站接口，余额购买几秒完成；余额不够时用银行卡 / 币安补差额，验证推送给你确认；敏感信息全部加密（需设置 `OYUNFOR_SECRET`）；默认演练模式 |
+| [Oyunfor 礼品卡购买](plugins.v2/oyunforgiftcard/README.md) | 购买土耳其区 App Store 礼品卡。支持只读预热、余额下单、银行卡或币安补差额、进度查询与分批取码。需设置 `OYUNFOR_SECRET`，默认开启演练模式 |
 
 ## 安装
 

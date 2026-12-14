@@ -20,11 +20,6 @@ from urllib.parse import urljoin, urlparse
 BASE_URL = "https://www.oyunfor.com"
 # App Store 礼品卡分类页与商品页地址规律（来自公开的商品链接）
 CATEGORY_PATH = "/apple-store/apple-store-itunes-gift-card"
-# 订单页候选地址（找不到「Siparişlerim」链接时依次尝试）
-ORDERS_PATHS = ("/profil/aldiklarim", "/hesabim/siparislerim", "/siparislerim", "/hesabim/siparis-gecmisi",
-                "/hesabim/siparisler", "/uye/siparislerim", "/hesabim")
-# 订单列表页（会同时列出历史订单的兑换码）；Oyunfor 用余额下单后直接跳到 /profil/aldiklarim?islem=ok
-ORDERS_LIST_RE = re.compile(r"(^|/)(aldiklarim|siparislerim|siparis-gecmisi|siparisler|orders)/?$", re.I)
 LOGIN_PATHS = ("/giris", "/giris-yap", "/uye-girisi", "/login", "/hesabim/giris")
 
 # App Store / iTunes 兑换码：16 位，以 X 开头；也兼容 4-4-4-4 分组写法
@@ -57,10 +52,6 @@ TEXT_PATTERNS: Dict[str, List[str]] = {
                        r"^ok$"],
     "reveal_code": [r"kodu? (goster|gor|al)\b", r"kodlari (goster|gor)\b", r"^goster$", r"^show (code|pin)\b",
                     r"^reveal\b", r"epin(i)? goster"],
-    "orders_link": [r"^siparislerim$", r"^siparis gecmisi$", r"^siparislerim\b", r"^aldiklarim$", r"^my orders$",
-                    r"^orders$"],
-    "order_detail": [r"^detay(lar)?$", r"^detay(i)? (gor|goruntule|goster)\b", r"^goruntule$", r"^incele$",
-                     r"siparis detay", r"kodu? (goster|gor)\b", r"^details?$", r"^view$"],
     "login_link": [r"^giris yap$", r"^giris$", r"^uye girisi$", r"^giris yap ?/ ?uye ol$", r"^login$", r"^sign in$"],
     "login_submit": [r"^giris yap$", r"^giris$", r"^oturum ac$", r"^login$", r"^sign in$", r"^devam$"],
     "otp_submit": [r"^(gonder|onayla|dogrula|devam|devam et|tamam|ileri|submit|confirm|continue|verify|ok|next)\b"],
@@ -243,8 +234,9 @@ def mask_code(code: str) -> str:
 
 
 # 页面上的卡号片段（如 533171*****1307、**** **** **** 1307、4242 42** **** 4242）：前 6 位能看出发卡机构
-_CARD_RUN_RE = re.compile(r"(?<![\w*•])[\d*•]{2,}(?:[ -][\d*•]{2,})*(?![\w*•])")
-_CARD_FULL_RE = re.compile(r"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)")
+# 金额和卡号常紧挨着显示。不要把 102.50 的 50 当成卡号的第一组。
+_CARD_RUN_RE = re.compile(r"(?<!\d[.,])(?<![\w*•])[\d*•]{2,}(?:[ -][\d*•]{2,})*(?![\w*•])")
+_CARD_FULL_RE = re.compile(r"(?<!\d[.,])(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)")
 
 
 _PHONE_RE = re.compile(r"\+?\d[\d\s().-]{6,}\d")
@@ -420,12 +412,14 @@ JS_FIND_INPUT = "([kind, overrideSel]) => {" + _JS_FOLD + r"""
 """
 
 JS_VERIFY_STATE = "([otpSel, loose]) => {" + _JS_FOLD + r"""
-    const text = fold(document.body ? document.body.innerText : '').slice(0, 8000);
+    // 关键词匹配用归一化文本，提醒保留银行原文大小写与土耳其语字符。
+    const original = (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').trim().slice(0, 8000);
+    const text = fold(original);
     const verifyRe = /(3d ?secure|3-d secure|\b3ds\b|dogrulama|tek kullanimlik|one[- ]?time|\botp\b|verification|\bsms\b|authenticat|authoris|authoriz|approve|digital token|digibank|secure ?code|id check|visa secure|safekey|guvenlik kodu|onay kodu|sifre)/;
     const verifyText = verifyRe.test(text);
     // 验证提示那句话（发给用户看）：第一个验证关键词前后的一段
     const hit = text.match(verifyRe);
-    const focus = hit ? text.slice(Math.max(0, hit.index - 100), hit.index + 160) : '';
+    const focus = hit ? original.slice(Math.max(0, hit.index - 100), hit.index + 160) : '';
     const appText = /(approve|authoris|authoriz|push notification|notification|digital token|digibank|banking app|mobile app|in-app|\bin (the|your) [a-z0-9 ]{0,20}\bapp\b|confirm (the |this |your )?(payment|purchase|transaction)|waiting for (your )?(confirmation|approval)|\bokx\b|revolut|\bwise\b|uygulama(niz|si)?(dan| uzerinden| ile)|mobil uygulama|onaylayin|onay bekleniyor|check your (phone|device|app)|open your)/.test(text);
     const errorText = /(hatali|yanlis|incorrect|invalid|wrong|gecersiz|tekrar deneyin|try again|did not match|eslesmedi)/.test(text);
     // 一定不是验证码框的（卡信息、优惠券、搜索、数量等）
@@ -464,7 +458,7 @@ JS_VERIFY_STATE = "([otpSel, loose]) => {" + _JS_FOLD + r"""
         // loose：银行验证页（外站）上只要有能输入的框，就当成验证码框
         if (c.score <= 1 || consider.length === 1 || (loose && verifyText)) otp = {id: mark(c.el), score: c.score};
     }
-    return {verifyText, appText, errorText, otp, inputs, title: document.title || '', snippet: text.slice(0, 240), focus, url: location.href};
+    return {verifyText, appText, errorText, otp, inputs, title: document.title || '', snippet: original.slice(0, 240), focus, url: location.href};
 }
 """
 
@@ -673,6 +667,7 @@ class PurchaseResult:
     paid_by: str = ""
     # 余额不够时用银行卡 / 币安补的差额（TL）
     charge: Optional[float] = None
+    elapsed: float = 0.0
 
 
 class FlowError(Exception):
@@ -700,6 +695,9 @@ class Interaction:
     def payment_feedback(self, text: str) -> None:
         """币安付款过程中的提示"""
 
+    def interaction_done(self) -> None:
+        """验证或付款等待结束，释放对日常消息的接管。"""
+
     def poll(self) -> Optional[str]:
         """非阻塞取用户输入：数字验证码 / 'ok' / 'cancel'；没有输入返回 None"""
         return None
@@ -721,6 +719,8 @@ class StepRecorder:
         self.index = 0
         self.steps: List[str] = []
         self.lines: List[str] = []
+        self._last_flush: Optional[float] = None
+        self._written_lines = 0
         self.last_screenshot: Optional[Path] = None
         # 平常步骤截图连续失败的次数
         self.snap_fails = 0
@@ -744,11 +744,21 @@ class StepRecorder:
             self.steps.append(text)
             self.log(text)
             self.lines.append(f"{time.strftime('%H:%M:%S')} {text}")
-            if self.directory:
-                try:
-                    self.write("steps.log", ("\n".join(self.lines) + "\n").encode("utf-8"))
-                except Exception:  # noqa
-                    pass
+            # 进度立即推给 MP。合并短时间内的多条记录，避免每步在 NAS 上重写整个加密日志。
+            if self.directory and (self._last_flush is None or time.monotonic() - self._last_flush >= 1):
+                self.flush()
+
+    def flush(self):
+        """提交前、结束时补写诊断日志。写盘失败不改变交易结果。"""
+        with self._lock:
+            if not self.directory or self._written_lines == len(self.lines):
+                return
+            self._last_flush = time.monotonic()
+            try:
+                self.write("steps.log", ("\n".join(self.lines) + "\n").encode("utf-8"))
+                self._written_lines = len(self.lines)
+            except Exception:  # noqa
+                pass
 
     def snap(self, page: Any, name: str, html: bool = True, mask: Optional[List[Any]] = None,
              full_page: bool = True) -> Optional[Path]:
@@ -897,7 +907,7 @@ class OyunforShop:
             return
         if pages and pages[-1] is not self.page:
             self.page = pages[-1]
-            self.note(f"切换到新打开的页面：{self.page.url[:100]}")
+            self.note(f"切换到新打开的页面：{urlparse(self.page.url).hostname or '等待加载'}")
 
     def goto(self, path: str, what: str = "", wait_load: bool = True) -> None:
         """:param wait_load: 是否再等页面图片等全部加载完（后面会自己轮询元素的地方不用等）"""
@@ -980,7 +990,7 @@ class OyunforShop:
             self.log(f"查找元素 {key} 失败：{str(err)[:120]}")
             return None
 
-    def click(self, found: Dict[str, Any], frame: Any = None, what: str = "") -> bool:
+    def click(self, found: Dict[str, Any], frame: Any = None, what: str = "", once: bool = False) -> bool:
         target = frame or self.page
         locator = target.locator(f'[data-mpx="{found["id"]}"]').first
         try:
@@ -993,6 +1003,10 @@ class OyunforShop:
                 self.note(f"点击「{what or found.get('text')}」")
                 return True
             except Exception as err:
+                if once:
+                    # 点击可能已经送达，超时不能推断付款失败，禁止强制点击和脚本补点。
+                    self.note(f"无法确认点击结果（{type(err).__name__}），不重复点击")
+                    return False
                 last = err
         try:
             locator.evaluate("el => el.click()")
@@ -1475,7 +1489,7 @@ class OyunforShop:
                 current = locator.input_value(timeout=3000)
                 ok = (re.sub(r"\D", "", current) == re.sub(r"\D", "", value)) if digits else bool(current)
             except Exception as err:
-                raise FlowError("failed", f"填写「{what}」失败：{str(err)[:100]}")
+                raise FlowError("failed", f"填写「{what}」失败（{type(err).__name__}）")
         if not ok:
             raise FlowError("failed", f"填写「{what}」后校验不一致")
         self.note(f"已填写{what}" + ("" if secret else f"：{value}"))
@@ -1630,8 +1644,11 @@ class OyunforShop:
         baseline = self.outcome_baseline()
         gateway_error_before = self._gateway_error()
         clicked_at = time.time()
-        if not self.click(button, frame=frame, what=f"付款（{button.get('text')}）"):
-            raise FlowError("failed", "点击付款按钮失败")
+        if interaction.cancelled():
+            return OUT_CANCELLED, "已取消，未点击付款", ""
+        if not self.click(button, frame=frame, what=f"付款（{button.get('text')}）", once=True):
+            return OUT_UNKNOWN, "未能确认付款按钮的点击结果", ""
+        dialog_sent = False
         verification = ""
         verify_started = None
         verify_notified_kind = ""
@@ -1689,7 +1706,7 @@ class OyunforShop:
                     verify_notified_kind = kind
                     verification = verification or kind
                     shot = self.snap(f"verify-{kind}")
-                    self.note(f"需要验证（{kind}）：{vstate.get('snippet', '')[:120]}")
+                    self.note(f"需要验证（{kind}）")
                     interaction.verification_needed(kind, vstate.get("snippet", ""), attempts, shot)
                 if pending_code:
                     if vstate.get("otp"):
@@ -1714,7 +1731,7 @@ class OyunforShop:
                         and last_submit > last_feedback):
                     last_feedback = time.time()
                     interaction.verification_feedback("验证页提示验证码错误或已过期，请重新发送")
-            elif verify_started is None and self.on_site() and self.page.url == start_url:
+            elif not dialog_sent and verify_started is None and self.on_site() and self.page.url == start_url:
                 # 余额支付可能弹出确认框
                 dialog = None
                 try:
@@ -1726,7 +1743,9 @@ class OyunforShop:
                                       scope='[role=dialog],[role=alertdialog],.modal.show,.modal.in,.swal2-popup,.sweet-alert,.jconfirm-box,.popup.active,.mfp-content,.fancybox-content')
                     if found:
                         self.snap("confirm-dialog")
-                        self.click(found, what=f"确认对话框（{found.get('text')}）")
+                        dialog_sent = True
+                        if not interaction.cancelled():
+                            self.click(found, what=f"确认对话框（{found.get('text')}）", once=True)
             try:
                 self.page.wait_for_timeout(1000)
             except Exception:  # noqa
@@ -1756,7 +1775,7 @@ class OyunforShop:
         found = self.find("otp_submit", frame=frame, maxLen=30,
                           selector="button,input[type=submit],input[type=button],a,[role=button]")
         if found:
-            self.click(found, frame=frame, what=f"提交验证码（{found.get('text')}）")
+            self.click(found, frame=frame, what=f"提交验证码（{found.get('text')}）", once=True)
         else:
             locator.press("Enter")
             self.note("按回车提交验证码")
@@ -1879,10 +1898,14 @@ class OyunforShop:
     # ------------------------------------------------------------ 币安支付
     @staticmethod
     def _is_binance_host(url: str) -> bool:
-        parsed = urlparse(url or "")
-        host = parsed.hostname or ""
-        return (host.endswith("binance.com") or host.endswith("binance.me") or host.endswith("binance.info")
-                or "/binance" in (parsed.path or "").lower())
+        try:
+            parsed = urlparse(url or "")
+            host = parsed.hostname or ""
+            return (parsed.scheme in ("https", "bnc") and parsed.port in (None, 443)
+                    and parsed.username is None and "\\" not in url
+                    and any(host == d or host.endswith("." + d) for d in ("binance.com", "binance.me", "binance.info")))
+        except ValueError:
+            return False
 
     def _binance_state(self, ignore_links: Optional[set] = None,
                        ignore_qr: Optional[List[str]] = None) -> Optional[Tuple[Any, Dict[str, Any]]]:
@@ -1892,14 +1915,17 @@ class OyunforShop:
         """
         best = None
         for frame in self._frames():
+            on_binance = self._is_binance_host(frame.url or "")
+            if not on_binance and not self.on_site(frame.url or ""):
+                continue
             try:
                 state = frame.evaluate(JS_BINANCE_STATE, [list(ignore_qr or [])])
             except Exception:  # noqa
                 continue
             if not isinstance(state, dict):
                 continue
-            if ignore_links:
-                state["links"] = [link for link in state.get("links") or [] if link not in ignore_links]
+            state["links"] = [link for link in state.get("links") or []
+                              if link not in (ignore_links or ()) and self._is_binance_host(link)]
             for selector in self.override_selectors("binance_qr"):
                 try:
                     locator = frame.locator(selector).first
@@ -1911,7 +1937,6 @@ class OyunforShop:
                         break
                 except Exception:  # noqa
                     continue
-            on_binance = self._is_binance_host(frame.url or "")
             has_qr = bool(state.get("qr"))
             relevant = (on_binance and (has_qr or state.get("binanceText") or state.get("links"))) or \
                        (has_qr and state.get("binanceText")) or bool(state.get("links"))
@@ -1943,14 +1968,35 @@ class OyunforShop:
             self.note(f"二维码截图失败：{str(err)[:120]}")
             return None
 
-    def check_codes_in_tab(self, known: Iterable[str], quantity: int) -> Tuple[List[str], str]:
+    def check_codes_in_tab(self, known: Iterable[str], quantity: int, orders_before: Any = None) -> Tuple[List[str], str]:
         """另开一个标签页去订单页查兑换码（不打扰正在显示的付款页）"""
+        if orders_before is None:
+            return [], ""
+        from .api import parse_order_page
+
         main = self.page
         tab = None
         try:
             tab = self.context.new_page()
             self.page = tab
-            return self.collect_codes(known, quantity)
+            self.goto(self.overrides.get("orders_url") or OYUNFOR_ORDERS_PATH, "已购商品", wait_load=False)
+            if (not self.on_site() or not self._page_ok()
+                    or urlparse(tab.url).path.rstrip("/") != urlparse(orders_before.url).path.rstrip("/")):
+                return [], ""
+            after = parse_order_page(tab.content(), tab.url, self.overrides.get("code_regex"))
+            new = [p for p in after.details if p not in orders_before.details]
+            if new or after.details or orders_before.details:
+                if len(new) != 1:
+                    return [], ""
+                return self.collect_detail_codes(new[0], known, quantity)
+            if orders_before.reveal_count:
+                return [], ""
+            fresh = [code for code in after.codes if code not in known]
+            if fresh:
+                return (fresh if len(fresh) <= quantity else []), tab.url
+            if after.reveal_count > orders_before.reveal_count:
+                return self.collect_codes(known, quantity)
+            return [], ""
         except FlowError as err:
             self.note(f"查订单失败：{err.message}")
             return [], ""
@@ -1967,7 +2013,7 @@ class OyunforShop:
 
     def submit_and_wait_binance(self, frame: Any, button: Dict[str, Any], interaction: Interaction,
                                 pay_timeout: int, known: Iterable[str], quantity: int,
-                                appear_timeout: int = 90) -> Tuple[str, str, List[str], str, bool]:
+                                appear_timeout: int = 90, orders_before: Any = None) -> Tuple[str, str, List[str], str, bool]:
         """
         点击付款，拿到币安付款二维码/链接推送给用户，然后等用户付款。
         :return: (结果, 说明, 兑换码, 订单地址, 用户是否说过已付款)
@@ -1977,8 +2023,10 @@ class OyunforShop:
         ignore_links = set(before[1].get("links") or []) if before else set()
         # 付款前就在页面上的「二维码样」图片（多半是币安 Logo）不算
         ignore_qr = [before[1]["qr"]["id"]] if before and before[1].get("qr") else []
-        if not self.click(button, frame=frame, what=f"创建币安付款（{button.get('text')}）"):
-            raise FlowError("failed", "点击付款按钮失败")
+        if interaction.cancelled():
+            return OUT_CANCELLED, "已取消，未创建币安付款", [], "", False
+        if not self.click(button, frame=frame, what=f"创建币安付款（{button.get('text')}）", once=True):
+            return OUT_UNKNOWN, "未能确认币安付款按钮的点击结果", [], "", False
         start = time.time()
         shown_at = None
         seen_at = None
@@ -1996,6 +2044,8 @@ class OyunforShop:
             command = interaction.poll()
             if command == "cancel" or interaction.cancelled():
                 self.snap("cancelled")
+                if user_paid or binance_paid or command == "ok":
+                    return OUT_UNKNOWN, "已报告付款后停止等待，尚未确认发货", [], "", True
                 return OUT_CANCELLED, "已按你的指令取消（不付款的话，币安订单到期会自动关闭）", [], "", user_paid
             if command:
                 if not user_paid:
@@ -2009,6 +2059,8 @@ class OyunforShop:
                 return OUT_SUCCESS, detail, [], "", user_paid
             if outcome == OUT_FAILED:
                 self.snap("result-failed")
+                if user_paid or binance_paid:
+                    return OUT_UNKNOWN, "已报告付款，但商店返回失败", [], "", True
                 return OUT_FAILED, detail, [], "", user_paid
 
             state = self._binance_state(ignore_links, ignore_qr)
@@ -2022,6 +2074,8 @@ class OyunforShop:
                     last_check = 0.0
                 elif not binance_paid and any(re.search(p, text) for p in BINANCE_EXPIRED_TEXT) and shown_at:
                     self.snap("binance-expired")
+                    if user_paid:
+                        return OUT_UNKNOWN, "已报告付款，但币安付款单已过期或关闭", [], "", True
                     return OUT_TIMEOUT, "币安付款单已过期或关闭", [], "", user_paid
                 links = "|".join(info.get("links") or [])
                 seen_at = seen_at or now
@@ -2032,6 +2086,8 @@ class OyunforShop:
                 if first_ready or relink:
                     last_links = links
                     shown_at = shown_at or time.time()
+                    if not (user_paid or binance_paid):
+                        last_check = now
                     shot = self.snap("binance-pay")
                     qr = self._snap_element(bframe, info["qr"], "binance-qr") if info.get("qr") else None
                     self.note(f"币安付款信息：金额 {info.get('amount') or '?'} {info.get('currency') or ''}，"
@@ -2044,14 +2100,14 @@ class OyunforShop:
                 interval = 10 if (user_paid or binance_paid) else 30
                 if now - last_check > interval:
                     last_check = now
-                    codes, order_url = self.check_codes_in_tab(known, quantity)
+                    codes, order_url = self.check_codes_in_tab(known, quantity, orders_before)
                     if codes:
                         self.note("订单页已经出现新的兑换码")
                         return OUT_SUCCESS, "订单页出现了新的兑换码", codes, order_url, user_paid
                     if user_paid and not binance_paid:
                         interaction.payment_feedback("还没在订单里查到付款，继续等待（币安确认通常需要几十秒）")
                 if now - shown_at > pay_timeout:
-                    codes, order_url = self.check_codes_in_tab(known, quantity)
+                    codes, order_url = self.check_codes_in_tab(known, quantity, orders_before)
                     if codes:
                         return OUT_SUCCESS, "订单页出现了新的兑换码", codes, order_url, user_paid
                     self.snap("binance-timeout")
@@ -2082,7 +2138,7 @@ class OyunforShop:
 
     def reveal_codes(self) -> int:
         clicked = 0
-        for _ in range(6):
+        for _ in range(10):
             found = self.find("reveal_code", maxLen=30, skipMarked=True)
             if not found:
                 break
@@ -2098,69 +2154,38 @@ class OyunforShop:
             self.settle(5)
         return clicked
 
+    def collect_detail_codes(self, path: str, known: Iterable[str], quantity: int) -> Tuple[List[str], str]:
+        """只在已核对的新增订单详情上点击显示，不去列表里猜最新一笔。"""
+        from .api import ORDER_DETAIL_RE
+
+        if not ORDER_DETAIL_RE.fullmatch(path):
+            return [], ""
+        self.goto(path, "新订单详情", wait_load=False)
+        if not self.on_site() or urlparse(self.page.url).path.rstrip("/") != path.rstrip("/") or not self._page_ok():
+            return [], ""
+        codes = [code for code in self.scan_codes() if code not in known]
+        if len(codes) < quantity and self.reveal_codes():
+            codes = [code for code in self.scan_codes() if code not in known]
+        self.snap("order-detail")
+        return (codes if len(codes) <= quantity else []), self.page.url
+
     def collect_codes(self, known: Iterable[str], quantity: int = 1) -> Tuple[List[str], str]:
-        """在结果页/订单页找新的兑换码"""
-        known_set = known if known is not None else ()
+        """只有列表新增了显示按钮且无旧隐藏码时才调用。禁止在支付页或历史订单上猜测。"""
+        from .api import parse_order_page
 
-        def fresh(items: List[str]) -> List[str]:
-            return [c for c in items if c not in known_set]
-
-        opened = bool(ORDERS_LIST_RE.search(urlparse(self.page.url).path))
-        if opened:
-            # 付款后直接到了订单列表页：列表里可能有历史订单的码，不能直接扫，去最新一笔订单的详情里找
-            self.note("付款后到了订单列表页，打开最新一笔订单找兑换码")
-        else:
-            codes = fresh(self.scan_codes())
-            if not codes and self.reveal_codes():
-                codes = fresh(self.scan_codes())
-                self.snap("codes-revealed")
-            if codes:
-                return codes, self.page.url
-            # 去订单页：打开最新一笔订单。直接打开 Oyunfor 的「已购商品」页（/profil/aldiklarim），
-            # 不先在当前页、首页上找「我的订单」链接（少加载一两个页面）；打不开再按老办法找
-            self.note("结果页没有兑换码，去订单页查找")
-            orders_url = self.overrides.get("orders_url")
-            if orders_url:
-                self.goto(orders_url, "订单页")
-                opened = True
-            elif self._open_orders_page(OYUNFOR_ORDERS_PATH):
-                opened = True
-            elif self.find_and_click("orders_link", "我的订单", maxLen=30):
-                self.settle()
-                opened = True
-            else:
-                self.goto("/", "首页")
-                if self.find_and_click("orders_link", "我的订单", maxLen=30):
-                    self.settle()
-                    opened = True
-        if not opened or not self._page_ok():
-            for path in ORDERS_PATHS:
-                if self._open_orders_page(path):
-                    opened = True
-                    break
-        self.snap("orders")
-        codes: List[str] = []
-        # 先打开最新一笔订单的详情（列表页可能显示历史订单的兑换码，不能直接拿列表里的）
-        found = self.find("order_detail", maxLen=40)
-        if found and self.click(found, what=f"最新订单（{found.get('text')}）"):
-            self.settle()
-            self.pause()
-            codes = fresh(self.scan_codes())
-            if not codes:
-                self.reveal_codes()
-                codes = fresh(self.scan_codes())
-            self.snap("order-detail")
-        else:
-            self.reveal_codes()
-            codes = fresh(self.scan_codes())
-            self.snap("orders-revealed")
-        # 订单页可能列出很多历史兑换码：只取最前面的 quantity 个新码
-        return codes[:max(1, quantity)], self.page.url
-
-    def _open_orders_page(self, path: str) -> bool:
-        """打开一个订单页地址，像订单页就返回 True"""
-        self.goto(path, "订单页")
-        return self._page_ok() and bool(re.search(r"siparis|order|aldik", fold(self.page_text().get("text"))))
+        path = self.overrides.get("orders_url") or OYUNFOR_ORDERS_PATH
+        if not self.on_site() or urlparse(self.page.url).path.strip("/") != urlparse(path).path.strip("/"):
+            self.goto(path, "已购商品", wait_load=False)
+        if not self.on_site() or urlparse(self.page.url).path.strip("/") != urlparse(path).path.strip("/") or not self._page_ok():
+            return [], ""
+        page = parse_order_page(self.page.content(), self.page.url, self.overrides.get("code_regex"))
+        if page.details or page.reveal_count > quantity:
+            return [], ""
+        codes = [code for code in self.scan_codes() if code not in known]
+        if len(codes) < quantity and page.reveal_count and self.reveal_codes():
+            codes = [code for code in self.scan_codes() if code not in known]
+        self.snap("orders-revealed")
+        return (codes if len(codes) <= quantity else []), self.page.url
 
     def _page_ok(self) -> bool:
         data = self.page_text()

@@ -44,6 +44,9 @@ class FakeClock:
     def time(self) -> float:
         return self.now
 
+    def monotonic(self) -> float:
+        return self.now
+
     def sleep(self, seconds: float):
         self.now += seconds
         self.slept += seconds
@@ -54,4 +57,5 @@ def clock(monkeypatch):
     """流程里的等待（找兑换码、等订单完成）用假时钟"""
     fake = FakeClock()
     monkeypatch.setattr(sys.modules[f"{PACKAGE}.flow"], "time", fake)
+    monkeypatch.setattr(sys.modules[f"{PACKAGE}.api"], "time", fake)
     return fake

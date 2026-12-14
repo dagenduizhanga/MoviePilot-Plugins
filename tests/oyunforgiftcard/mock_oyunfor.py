@@ -107,9 +107,18 @@ def money(value):
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "MockOyunfor/1.0"
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
 
     def log_message(self, *args):  # 安静
         pass
+
+    def handle(self):
+        try:
+            super().handle()
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            # Windows 上客户端关闭空闲 keep-alive 连接时可能发送 RST。
+            self.close_connection = True
 
     # ------------------------------------------------------------ 工具
     @property
@@ -432,8 +441,12 @@ class Handler(BaseHTTPRequestHandler):
                 STATE["orders"][order_id] = {"id": order_id, "product": cart[0]["product"],
                                              "qty": sum(i["qty"] for i in cart), "total": total,
                                              "status": "Ödeme Bekleniyor", "codes": [], "method": method}
-            target = f"/odeme/kart?order={order_id}" if method == "kart" else f"/odeme/binance?order={order_id}"
-            return self.send_json({"status": 1, "paytrTokens": self.main + target})
+                hosted = STATE["binance_mode"] == "hosted"
+            if method == "binance" and hosted:
+                url = f"{self.gateway}/binance/checkout/{order_id}"
+            else:
+                url = f"{self.main}/odeme/{method}?order={order_id}"
+            return self.send_json({"status": 1, "paytrTokens": url})
         if path == "/sepet/sil":
             idx = int(data.get("index") or 0)
             with LOCK:
@@ -1120,7 +1133,7 @@ setInterval(async () => {{ const r = await fetch('/binance/status?order={order}'
 
 
 def start_background(port):
-    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server

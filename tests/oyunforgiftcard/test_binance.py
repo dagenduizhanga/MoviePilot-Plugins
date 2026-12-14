@@ -3,6 +3,8 @@
 """
 import time
 
+import pytest
+
 from app.core.event import Event
 from app.schemas.types import EventType
 
@@ -84,8 +86,18 @@ def test_binance_page_not_redirecting_user_says_paid(oyun, site):
     assert codes_of(oyun, record) == ["X01001QZ1ABCDEFG"]
 
 
-def test_binance_hosted_checkout(oyun, site):
+@pytest.fixture
+def hosted_checkout(site, monkeypatch):
+    """仅在模拟收银台的测试中接受本机的跨域付款页面。"""
+    from app.plugins.oyunforgiftcard.shop import OyunforShop
+
+    valid = OyunforShop._is_binance_host
+    gateway = site.url.replace("127.0.0.1", "localhost") + "/binance/checkout/"
+    monkeypatch.setattr(OyunforShop, "_is_binance_host", staticmethod(lambda url: url.startswith(gateway) or valid(url)))
     site.set(binance_mode="hosted")
+
+
+def test_binance_hosted_checkout(oyun, site, hosted_checkout):
     _binance(oyun)
     prompt = _start_and_get_prompt(oyun)
     assert f"{site.url.replace('127.0.0.1', 'localhost')}/binance/checkout/1001" in prompt["text"]
@@ -135,6 +147,18 @@ def test_binance_cancel(oyun, site):
     time.sleep(0.1)
 
 
+def test_binance_cancel_after_user_paid_remains_uncertain(oyun, site):
+    _binance(oyun)
+    _start_and_get_prompt(oyun)
+    assert oyun.submit_code("ok")[0]
+    assert oyun.cancel_job()[0]
+    assert wait_idle(oyun, 30)
+    record = oyun.get_data("history")[-1]
+    assert record["code"] == "unknown" and "不要重复购买" in record["message"]
+    assert oyun.today_spent_count() == 1
+    assert len(site.posts("/payment/paymentSender")) == 1
+
+
 def test_binance_qr_selector_override(oyun, site):
     """自动识别不到时可以用 binance_qr 指定二维码元素"""
     _binance(oyun, selectors='{"binance_qr": ".binance-pay-box img.qr-code"}')
@@ -144,15 +168,16 @@ def test_binance_qr_selector_override(oyun, site):
     assert wait_idle(oyun, 60)
 
 
-def test_binance_single_message_waits_for_qr(oyun, site):
+def test_binance_single_message_waits_for_qr(oyun, site, hosted_checkout):
     """真实币安收银台链接先出来、二维码过几秒才画好：只推一条消息，而且带二维码图片"""
-    site.set(binance_mode="hosted", binance_qr_delay="3000")
+    site.set(binance_qr_delay="3000")
     _binance(oyun)
     prompt = _start_and_get_prompt(oyun)
     time.sleep(2)
     prompts = [m for m in oyun.messages if "请用币安付款" in (m.get("title") or "")]
     assert len(prompts) == 1, [m.get("title") for m in oyun.messages]
     assert prompt.get("image"), prompt
+    assert "/binance/checkout/1001" in prompt["text"] and "6.25 USDT" in prompt["text"]
     site.binance_pay(1001)
     assert wait_idle(oyun, 90)
     assert oyun.get_data("history")[-1]["code"] == "success"

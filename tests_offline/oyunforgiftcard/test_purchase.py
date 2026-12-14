@@ -180,8 +180,8 @@ def test_cloudflare_on_direct_falls_back_to_browser():
     assert state["browser_launches"] == 1
 
 
-def test_purchases_page_challenged_does_not_launch_browser_before_order():
-    """已购商品页直连被拦：下单前不为了「基线」启动浏览器；下单后再用浏览器取码"""
+def test_purchases_page_challenged_establishes_baseline_in_browser():
+    """已购商品页直连被拦时重新核对浏览器里的购物车，避免用旧码冒充新码。"""
     site = FakeSite(balance=1000)
     site.challenge_orders_http = True
     launches_at_order = []
@@ -195,7 +195,7 @@ def test_purchases_page_challenged_does_not_launch_browser_before_order():
     site.handle = handle
     result, _, state = buy(site, amount=250)
     assert result.status == "success" and result.codes == site.orders[0]["codes"]
-    assert launches_at_order == ["http"] and state["browser_launches"] == 1
+    assert launches_at_order == ["browser"] and state["browser_launches"] == 1
 
 
 def test_not_logged_in_reply_from_order_endpoint():
@@ -299,11 +299,12 @@ def test_prepare_then_buy_reuses_connection():
     site.cart = [{"id": "10433", "type": "1", "qty": 1, "price": 500.0}]
     session, state = make_session(site)
     prepared = flow.prepare(session)
-    assert prepared and prepared["cleared"] and site.cart == []
+    assert prepared and not prepared["cleared"] and len(site.cart) == 1
+    assert not site.posts("/basket/removeBasketProduct")
     gets_before = len([e for e in site.log if e[1] == "/sepetim"])
     result, _, _ = buy(site, amount=250, session=session, prepared=prepared)
     assert result.status == "success"
-    # 预热读过购物车，购买时不再先读一次
+    # 非空购物车可能在确认前被修改，先重读再处理
     assert len([e for e in site.log if e[1] == "/sepetim"]) - gets_before >= 1
 
 
