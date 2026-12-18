@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import urljoin, urlparse
 
+from .browser import redact_credentials
+
 BASE_URL = "https://www.oyunfor.com"
 # App Store 礼品卡分类页与商品页地址规律（来自公开的商品链接）
 CATEGORY_PATH = "/apple-store/apple-store-itunes-gift-card"
@@ -186,14 +188,15 @@ def extract_codes(text: Optional[str], custom: Optional[str] = None) -> List[str
     """从文本中提取兑换码（去重保序）"""
     upper = (text or "").upper()
     found: List[str] = []
-    if custom:
+    if isinstance(custom, str) and custom and len(custom) <= 512:
         try:
-            for match in re.finditer(custom, text or ""):
+            compiled = re.compile(custom)
+            for match in compiled.finditer(text or ""):
                 value = match.group(1) if match.groups() else match.group(0)
                 value = (value or "").strip()
                 if value and value not in found:
                     found.append(value)
-        except re.error:
+        except (re.error, OverflowError, RecursionError, TypeError, ValueError):
             pass
     for match in APPLE_CODE_RE.finditer(upper):
         if match.group(0) not in found:
@@ -388,7 +391,9 @@ JS_FIND_INPUT = "([kind, overrideSel]) => {" + _JS_FOLD + r"""
         quantity: {ac: /^$/, re: /(adet|quantity|\bqty\b|miktar|piece)/, not: /(sepet)/, types: /^(text|tel|number|)$/},
     };
     if (overrideSel) {
-        for (const el of document.querySelectorAll(overrideSel)) { if (visible(el)) return {id: mark(el), tag: el.tagName.toLowerCase(), type: el.type || '', maxlength: el.maxLength || -1, how: 'custom'}; }
+        try {
+            for (const el of document.querySelectorAll(overrideSel)) { if (visible(el)) return {id: mark(el), tag: el.tagName.toLowerCase(), type: el.type || '', maxlength: el.maxLength || -1, how: 'custom'}; }
+        } catch (_) {}
     }
     const rule = rules[kind];
     if (!rule) return null;
@@ -436,7 +441,7 @@ JS_VERIFY_STATE = "([otpSel, loose]) => {" + _JS_FOLD + r"""
         return {verifyText, appText, errorText, otp: {id: mark(singles[0]), group: singles.map(mark), score: 0},
                 inputs: singles.length, title: document.title || '', snippet: text.slice(0, 240), focus, url: location.href};
     }
-    if (otpSel) { for (const el of document.querySelectorAll(otpSel)) { if (visible(el)) { consider.push({el, score: -1}); } } }
+    if (otpSel) { try { for (const el of document.querySelectorAll(otpSel)) { if (visible(el)) { consider.push({el, score: -1}); } } } catch (_) {} }
     for (const el of document.querySelectorAll('input')) {
         const type = (el.getAttribute('type') || 'text').toLowerCase();
         if (!/^(text|tel|number|password)$/.test(type)) continue;
@@ -706,6 +711,9 @@ class Interaction:
         return False
 
 
+_CODE_SNAP_RE = re.compile(r"(order|code|result|stop|end|exception)", re.I)
+
+
 class StepRecorder:
     """
     每一步的截图与页面源码，保存在插件数据目录，便于排查和适配。
@@ -761,61 +769,95 @@ class StepRecorder:
                 pass
 
     def snap(self, page: Any, name: str, html: bool = True, mask: Optional[List[Any]] = None,
-             full_page: bool = True) -> Optional[Path]:
+             full_page: bool = True, mask_codes: Optional[bool] = None) -> Optional[Path]:
         if not self.directory or page is None:
             return None
         routine = not full_page
-        if routine and self.snap_fails >= ROUTINE_SNAP_MAX_FAILS:
-            # 平常步骤的截图连续失败：后面的不再试，免得每步白等几秒（出错 / 停下时的整页截图照常）
-            return None
-        self.index += 1
-        stem = f"{self.index:02d}-{re.sub(r'[^a-zA-Z0-9_-]+', '_', name)[:40]}"
+        with self._lock:
+            if routine and self.snap_fails >= ROUTINE_SNAP_MAX_FAILS:
+                # 平常步骤的截图连续失败：后面的不再试，免得每步白等几秒（出错 / 停下时的整页截图照常）
+                return None
+            self.index += 1
+            idx = self.index
+        stem = f"{idx:02d}-{re.sub(r'[^a-zA-Z0-9_-]+', '_', name)[:40]}"
         shot = None
         try:
             kwargs: Dict[str, Any] = {"type": "jpeg", "quality": 60, "full_page": full_page,
                                       "timeout": int(ROUTINE_SNAP_TIMEOUT * 1000) if routine else 15000}
             # 兑换码在截图里也遮住（文件本身已加密，这是第二道保险）
             masks = list(mask or [])
-            try:
-                codes = page.locator("text=/X[A-Z0-9]{15}/")
-                if codes.count():
-                    masks.append(codes)
-            except Exception:  # noqa
-                pass
+            scan_codes = mask_codes if mask_codes is not None else bool(_CODE_SNAP_RE.search(name))
+            if scan_codes:
+                try:
+                    codes = page.locator("text=/X[A-Z0-9]{15}/")
+                    if codes.count():
+                        masks.append(codes)
+                except Exception:  # noqa
+                    pass
+            if name.startswith("login-filled"):
+                try:
+                    pw = page.locator("input[type=password]")
+                    if pw.count():
+                        masks.append(pw)
+                except Exception:  # noqa
+                    pass
+            elif name.startswith("otp-submitted"):
+                try:
+                    otp_loc = page.locator("input[autocomplete=one-time-code], input[type=password], input[maxlength='1']")
+                    if otp_loc.count():
+                        masks.append(otp_loc)
+                except Exception:  # noqa
+                    pass
             if masks:
                 kwargs["mask"] = masks
-            shot = self.write(f"{stem}.jpg", page.screenshot(**kwargs))
-            self.last_screenshot = shot
-            if routine:
-                self.snap_fails = 0
+            raw_shot = page.screenshot(**kwargs)
+            with self._lock:
+                shot = self.write(f"{stem}.jpg", raw_shot)
+                self.last_screenshot = shot
+                if routine:
+                    self.snap_fails = 0
         except Exception as err:
-            self.log(f"截图失败（{name}）：{str(err)[:120]}")
-            if routine:
-                self.snap_fails += 1
-                if self.snap_fails >= ROUTINE_SNAP_MAX_FAILS:
-                    self.log("截图连续失败，本次运行后面的步骤截图跳过（出错时仍会截图），不影响购买")
+            with self._lock:
+                self.log(f"截图失败（{name}）：{redact_credentials(str(err))[:120]}")
+                if routine:
+                    self.snap_fails += 1
+                    if self.snap_fails >= ROUTINE_SNAP_MAX_FAILS:
+                        self.log("截图连续失败，本次运行后面的步骤截图跳过（出错时仍会截图），不影响购买")
         if html:
             try:
                 frames = [frame.url for frame in page.frames]
                 header = "<!-- url: %s\n frames:\n %s\n-->\n" % (page.url, "\n ".join(frames))
-                self.write(f"{stem}.html", (header + sanitize_html(page.content())).encode("utf-8"))
+                page_html = (header + sanitize_html(page.content())).encode("utf-8")
+                with self._lock:
+                    self.write(f"{stem}.html", page_html)
                 for i, frame in enumerate(page.frames[1:6], start=1):
                     try:
                         if not frame.url or frame.url.startswith("about:"):
                             continue
-                        self.write(f"{stem}.frame{i}.html",
-                                   (f"<!-- url: {frame.url} -->\n" + sanitize_html(frame.content())).encode("utf-8"))
+                        frame_html = (f"<!-- url: {frame.url} -->\n" + sanitize_html(frame.content())).encode("utf-8")
+                        with self._lock:
+                            self.write(f"{stem}.frame{i}.html", frame_html)
                     except Exception:  # noqa
                         continue
             except Exception as err:
-                self.log(f"保存页面源码失败（{name}）：{str(err)[:120]}")
+                with self._lock:
+                    self.log(f"保存页面源码失败（{name}）：{redact_credentials(str(err))[:120]}")
         return shot
 
 
-def sanitize_html(content: str) -> str:
-    """保存页面源码前去掉输入框里的值、像卡号的长数字和兑换码（文件还会再加密，这是第二道保险）"""
+def sanitize_html(content: str, custom_regex: Optional[str] = None) -> str:
+    """保存页面源码前去掉输入框里的值、凭据 URL、像卡号的长数字和兑换码（文件还会再加密，这是第二道保险）"""
     text = re.sub(r'(<input\b[^>]*?\bvalue=")([^"]*)(")', r"\1***\3", content or "", flags=re.I)
     text = re.sub(r"(<input\b[^>]*?\bvalue=')([^']*)(')", r"\1***\3", text, flags=re.I)
+    text = re.sub(r"(<input\b[^>]*?\bvalue=)([^\s\"'>][^\s>]*)", r"\1***", text, flags=re.I)
+    text = re.sub(r"(<textarea\b[^>]*>)(.*?)(</textarea>)", r"\1***\3", text, flags=re.I | re.S)
+    text = redact_credentials(text)
+    if isinstance(custom_regex, str) and custom_regex and len(custom_regex) <= 512:
+        try:
+            compiled = re.compile(custom_regex)
+            text = compiled.sub("[code]", text)
+        except (re.error, OverflowError, RecursionError, TypeError, ValueError):
+            pass
     text = APPLE_CODE_RE.sub("[code]", text)
     text = APPLE_CODE_GROUPED_RE.sub("[code]", text)
     return re.sub(r"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)", "[redacted]", text)
@@ -831,7 +873,10 @@ class OyunforShop:
         self.context = context
         self.page = page
         self.base_url = base_url.rstrip("/")
-        self.host = urlparse(self.base_url).hostname or ""
+        parsed_base = urlparse(self.base_url)
+        self.host = parsed_base.hostname or ""
+        self.scheme = (parsed_base.scheme or "https").lower()
+        self.port = parsed_base.port or (443 if self.scheme == "https" else 80)
         self.log = log
         self.recorder = recorder or StepRecorder(None, log)
         self.overrides = overrides or {}
@@ -847,10 +892,10 @@ class OyunforShop:
     def note(self, text: str):
         self.recorder.note(text)
 
-    def snap(self, name: str, html: bool = True) -> Optional[Path]:
+    def snap(self, name: str, html: bool = True, extra_masks: Optional[List[Any]] = None) -> Optional[Path]:
         # 只遮挡还在页面上的卡信息输入框（支付页跳走后旧的 frame 已失效，带着它截图会失败）
         live = []
-        for locator in self.card_masks:
+        for locator in list(self.card_masks) + list(extra_masks or ()):
             try:
                 if locator.count():
                     live.append(locator)
@@ -888,8 +933,48 @@ class OyunforShop:
         return urljoin(self.base_url + "/", path.lstrip("/"))
 
     def on_site(self, url: Optional[str] = None) -> bool:
-        host = urlparse(url or self.page.url).hostname or ""
-        return bool(host) and (host == self.host or host.endswith("." + self.host.split(".", 1)[-1]))
+        raw = self.page.url if url is None else url
+        if not raw:
+            return False
+        try:
+            parsed = urlparse(raw)
+            port = parsed.port
+        except ValueError:
+            return False
+        scheme = (parsed.scheme or "").lower()
+        if scheme != self.scheme:
+            return False
+        effective_port = port if port is not None else (443 if scheme == "https" else 80)
+        if effective_port != self.port:
+            return False
+        host = (parsed.hostname or "").lower()
+        self_host = (self.host or "").lower()
+        if not host or not self_host:
+            return False
+        if "." not in self_host or ":" in self_host or self_host.replace(".", "").isdigit():
+            return host == self_host
+        base = ".".join(self_host.split(".")[-2:])
+        return host == base or host.endswith("." + base)
+
+    def same_origin(self, url: Optional[str], ref_url: Optional[str] = None) -> bool:
+        """严格同源校验（协议 + 精确主机名 + 端口一致，且在当前站点内），用于登录验证码等敏感交互。"""
+        raw = self.page.url if url is None else url
+        ref = (self.page.url or self.base_url) if ref_url is None else ref_url
+        if not raw or not ref or not self.on_site(raw) or not self.on_site(ref):
+            return False
+        try:
+            p1, p2 = urlparse(raw), urlparse(ref)
+            port1 = p1.port
+            port2 = p2.port
+        except ValueError:
+            return False
+        s1, s2 = (p1.scheme or "").lower(), (p2.scheme or "").lower()
+        if not s1 or s1 != s2:
+            return False
+        ep1 = port1 if port1 is not None else (443 if s1 == "https" else 80)
+        ep2 = port2 if port2 is not None else (443 if s2 == "https" else 80)
+        h1, h2 = (p1.hostname or "").lower(), (p2.hostname or "").lower()
+        return bool(h1) and h1 == h2 and ep1 == ep2
 
     def override_selectors(self, key: str) -> List[str]:
         value = self.overrides.get(key)
@@ -909,21 +994,32 @@ class OyunforShop:
             self.page = pages[-1]
             self.note(f"切换到新打开的页面：{urlparse(self.page.url).hostname or '等待加载'}")
 
-    def goto(self, path: str, what: str = "", wait_load: bool = True) -> None:
+    def goto(self, path: str, what: str = "", wait_load: bool = True, allow_external: bool = False) -> None:
         """:param wait_load: 是否再等页面图片等全部加载完（后面会自己轮询元素的地方不用等）"""
+        if "\\" in (path or ""):
+            raise FlowError("failed", f"拒绝跳转到无效地址：{what or redact_credentials(path)}")
         target = self.url(path)
+        parsed = urlparse(target)
+        if not allow_external and (not self.on_site(target) or parsed.username is not None):
+            raise FlowError("failed", f"拒绝跳转到站外地址：{what or parsed.hostname or redact_credentials(target)}")
+        safe_target = redact_credentials(target)
         for attempt in range(len(CF_ERROR_RETRY_WAITS) + 1):
             try:
                 self.page.goto(target, wait_until="domcontentloaded", timeout=self.nav_timeout * 1000)
             except Exception as err:
-                self.note(f"打开 {what or target} 时出现异常（继续）：{str(err)[:160]}")
+                safe_err = redact_credentials(str(err))[:160]
+                self.note(f"打开 {what or safe_target} 时出现异常（继续）：{safe_err}")
                 cur = ""
                 try:
                     cur = self.page.url or ""
                 except Exception:  # noqa
                     pass
-                if not cur or cur.startswith("about:"):
-                    raise FlowError("site_error", f"打不开{what or '页面'}：{str(err)[:160]}")
+                cur_path = urlparse(cur).path.rstrip("/") if cur else ""
+                target_path = parsed.path.rstrip("/")
+                chal_state, _ = self._challenge_state()
+                on_target = bool(cur) and not cur.startswith("about:") and (allow_external or self.on_site(cur))
+                if not on_target or (cur_path != target_path and not chal_state):
+                    raise FlowError("site_error", f"打不开{what or '页面'}：{safe_err}")
             passed, reason = self.wait_challenge(self.nav_timeout)
             if not passed:
                 self.snap("challenge")
@@ -934,6 +1030,13 @@ class OyunforShop:
                     self.page.wait_for_load_state("load", timeout=int(PAGE_LOAD_MAX * 1000))
             except Exception:  # noqa
                 pass
+            cur_url = ""
+            try:
+                cur_url = self.page.url or ""
+            except Exception:  # noqa
+                pass
+            if not allow_external and cur_url and not self.on_site(cur_url):
+                raise FlowError("site_error", "页面重定向到站外地址，已停止操作")
             code = self.cf_error_code()
             if not code:
                 return
@@ -959,13 +1062,18 @@ class OyunforShop:
 
     def page_text(self, frame: Any = None) -> Dict[str, str]:
         target = frame or self.page
-        for _ in range(3):
+        for attempt in range(3):
+            if getattr(target, "is_detached", lambda: False)():
+                return {"text": "", "title": "", "url": ""}
             try:
                 data = target.evaluate(JS_PAGE_TEXT)
                 if isinstance(data, dict):
                     return data
             except Exception:  # noqa
-                time.sleep(0.5)
+                if getattr(target, "is_detached", lambda: False)():
+                    return {"text": "", "title": "", "url": ""}
+                if attempt < 2:
+                    time.sleep(0.5)
         return {"text": "", "title": "", "url": ""}
 
     def find(self, key: str, frame: Any = None, **opts) -> Optional[Dict[str, Any]]:
@@ -987,7 +1095,7 @@ class OyunforShop:
         try:
             return target.evaluate(JS_FIND_CLICKABLE, [patterns, opts])
         except Exception as err:
-            self.log(f"查找元素 {key} 失败：{str(err)[:120]}")
+            self.log(f"查找元素 {key} 失败：{redact_credentials(str(err))[:120]}")
             return None
 
     def click(self, found: Dict[str, Any], frame: Any = None, what: str = "", once: bool = False) -> bool:
@@ -1013,7 +1121,7 @@ class OyunforShop:
             self.note(f"点击「{what or found.get('text')}」（脚本点击）")
             return True
         except Exception:  # noqa
-            self.note(f"点击「{what or found.get('text')}」失败：{str(last)[:120]}")
+            self.note(f"点击「{what or found.get('text')}」失败：{redact_credentials(str(last))[:120]}")
             return False
 
     def find_and_click(self, key: str, what: str, frame: Any = None, **opts) -> bool:
@@ -1055,25 +1163,31 @@ class OyunforShop:
         seen = False
         clear_hits = 0
         last_click = 0.0
+        last_heartbeat = start
         title = ""
         while time.time() - start < timeout:
+            now = time.time()
             state, title = self._challenge_state()
             if state is False:
                 clear_hits += 1
                 if clear_hits >= 2 or not seen:
                     if seen:
-                        self.note(f"已通过 Cloudflare 质询（{time.time() - start:.0f} 秒）")
+                        self.note(f"已通过 Cloudflare 质询（{now - start:.0f} 秒）")
                     return True, ""
             elif state:
                 clear_hits = 0
                 if not seen:
                     self.note(f"遇到 Cloudflare 质询（{title}），等待通过，最长 {timeout} 秒")
+                    last_heartbeat = now
                 seen = True
                 low = fold(title)
                 if "attention required" in low or "access denied" in low:
                     return False, f"出口 IP 被 Cloudflare 拒绝（{title}），请更换网络或代理"
-                if time.time() - start > 5 and time.time() - last_click > 7 and self._click_turnstile():
-                    last_click = time.time()
+                if now - start > 5 and now - last_click > 7 and self._click_turnstile():
+                    last_click = now
+            if seen and now - last_heartbeat >= 15:
+                last_heartbeat = now
+                self.note(f"仍在等待 Cloudflare 质询通过（已等待 {now - start:.0f}/{timeout} 秒）")
             try:
                 self.page.wait_for_timeout(1000)
             except Exception:  # noqa
@@ -1132,10 +1246,12 @@ class OyunforShop:
             opened = bool(self._find_input("password"))
         if not opened:
             for path in LOGIN_PATHS:
-                self.goto(path, "登录页")
+                self.goto(path, "登录页", wait_load=False)
                 if self._find_input("password"):
                     opened = True
                     break
+        if not self.on_site(self.page.url):
+            raise FlowError("site_error", "登录页跳转到站外地址，已停止填写账号密码")
         password_input = self._find_input("password")
         if not password_input:
             self.snap("login-page")
@@ -1144,7 +1260,11 @@ class OyunforShop:
         if not email_input:
             self.snap("login-page")
             return False, "没有找到账号输入框"
+        if not self.on_site(self.page.url):
+            raise FlowError("site_error", "登录页跳转到站外地址，已停止填写账号密码")
         self._fill(email_input, username, "账号", secret=True)
+        if not self.on_site(self.page.url):
+            raise FlowError("site_error", "输入账号后页面跳转到站外地址，已停止填写密码")
         self._fill(password_input, password, "密码", secret=True)
         captcha = False
         try:
@@ -1152,25 +1272,38 @@ class OyunforShop:
         except Exception:  # noqa
             pass
         self.snap("login-filled", html=False)
+        if not self.on_site(self.page.url):
+            raise FlowError("site_error", "填写密码后页面跳转到站外地址，已停止提交登录")
         submit = (self.find("login_submit", maxLen=30, scope="form:has(input[type=password])", selector=BUTTON_SELECTOR)
                   or self.find("login_submit", maxLen=30, selector="button,input[type=submit],[role=button]"))
-        if not submit or not self.click(submit, what=f"登录（{submit.get('text')}）"):
+        if not self.on_site(self.page.url):
+            raise FlowError("site_error", "查找登录按钮时页面跳转到站外地址，已停止提交登录")
+        clicked = bool(submit and self.click(submit, what=f"登录（{submit.get('text')}）"))
+        if not clicked:
+            if not self.on_site(self.page.url):
+                raise FlowError("site_error", "点击登录失败后页面跳转到站外地址，已停止提交登录")
             try:
                 self.page.locator(f'[data-mpx="{password_input["id"]}"]').press("Enter")
             except Exception:  # noqa
                 return False, "没有找到登录按钮"
         self.settle()
         self.pause(1.5, 2.5)
+        if not self.on_site(self.page.url):
+            raise FlowError("site_error", "登录提交后页面跳转到站外地址，已停止操作")
         state = self.is_logged_in()
         if state:
             return True, "登录成功"
         # 登录后要求验证码（Oyunfor 会发到邮箱）
         if interaction:
-            verify = None if self._login_form_showing() else self._verify_frame_state()
+            verify = None if self._login_form_showing() else self._verify_frame_state(same_site_only=True)
             if verify and verify[1].get("otp"):
                 ok = self._relay_codes(interaction, verify_timeout, purpose="login")
+                if not self.on_site(self.page.url):
+                    raise FlowError("site_error", "登录验证后页面跳转到站外地址，已停止操作")
                 if ok:
                     self.settle()
+                    if not self.on_site(self.page.url):
+                        raise FlowError("site_error", "登录验证后页面跳转到站外地址，已停止操作")
                     if self.is_logged_in():
                         return True, "登录成功（已验证）"
         self.snap("login-result")
@@ -1396,55 +1529,62 @@ class OyunforShop:
 
     def fill_card(self, card: CardInfo) -> str:
         """选择已保存的卡，或填写卡信息；返回使用方式"""
-        if card.use_saved:
-            frame, found = self.saved_card_option(card.saved_last4)
-            if found:
-                self.click(found, frame=frame, what=f"已保存的卡（{found.get('text')[:40]}）")
-                self.card_frame = frame
-                self.pause()
-                self._ensure_radio_checked(found, frame)
-                # 已保存卡可能还要求 CVV
-                if card.cvv:
-                    for f in self._frames():
-                        cvv = self._find_input("cvv", f)
-                        if cvv:
-                            self._fill(cvv, card.cvv, "CVV", frame=f, secret=True, digits=True)
-                            break
-                return "saved"
+        try:
+            if card.use_saved:
+                frame, found = self.saved_card_option(card.saved_last4)
+                if found:
+                    self.click(found, frame=frame, what=f"已保存的卡（{(found.get('text') or '')[:40]}）")
+                    self.card_frame = frame
+                    self.pause()
+                    self._ensure_radio_checked(found, frame)
+                    # 已保存卡可能还要求 CVV
+                    if card.cvv:
+                        for f in self._frames():
+                            cvv = self._find_input("cvv", f)
+                            if cvv:
+                                self._fill(cvv, card.cvv, "CVV", frame=f, secret=True, digits=True)
+                                break
+                    return "saved"
+                if not card.has_manual:
+                    raise FlowError("failed", "没有找到已保存的卡，插件里也没有填写完整的卡信息")
+                self.note("没有找到已保存的卡，改为填写卡信息")
             if not card.has_manual:
-                raise FlowError("failed", "没有找到已保存的卡，插件里也没有填写完整的卡信息")
-            self.note("没有找到已保存的卡，改为填写卡信息")
-        if not card.has_manual:
-            raise FlowError("failed", "插件里没有填写完整的卡信息（卡号、有效期、CVV）")
-        target = None
-        for frame in self._frames():
-            if self._find_input("number", frame):
-                target = frame
-                break
-        if target is None:
-            raise FlowError("failed", "没有找到卡号输入框")
-        self.card_frame = target
-        number = re.sub(r"\D", "", card.number)
-        month, year = parse_expiry(card.expiry)
-        self._fill(self._find_input("number", target), number, "卡号", frame=target, secret=True, digits=True)
-        holder = self._find_input("holder", target)
-        if holder and card.holder:
-            self._fill(holder, card.holder, "持卡人", frame=target, secret=True)
-        expiry = self._find_input("expiry", target)
-        if expiry:
-            self._fill_expiry(expiry, month, year, target)
-        else:
-            month_el = self._find_input("month", target)
-            year_el = self._find_input("year", target)
-            if not month_el or not year_el:
-                raise FlowError("failed", "没有找到有效期输入框")
-            self._fill_part(month_el, [month, str(int(month))], target, "有效期月")
-            self._fill_part(year_el, [year, year[2:]], target, "有效期年")
-        cvv = self._find_input("cvv", target)
-        if not cvv:
-            raise FlowError("failed", "没有找到 CVV 输入框")
-        self._fill(cvv, card.cvv, "CVV", frame=target, secret=True, digits=True)
-        return "manual"
+                raise FlowError("failed", "插件里没有填写完整的卡信息（卡号、有效期、CVV）")
+            target = None
+            for frame in self._frames():
+                if self._find_input("number", frame):
+                    target = frame
+                    break
+            if target is None:
+                raise FlowError("failed", "没有找到卡号输入框")
+            self.card_frame = target
+            number = re.sub(r"\D", "", card.number)
+            parsed_expiry = parse_expiry(card.expiry)
+            if not parsed_expiry:
+                raise FlowError("failed", "银行卡有效期格式无效")
+            month, year = parsed_expiry
+            self._fill(self._find_input("number", target), number, "卡号", frame=target, secret=True, digits=True)
+            holder = self._find_input("holder", target)
+            if holder and card.holder:
+                self._fill(holder, card.holder, "持卡人", frame=target, secret=True)
+            expiry = self._find_input("expiry", target)
+            if expiry:
+                self._fill_expiry(expiry, month, year, target)
+            else:
+                month_el = self._find_input("month", target)
+                year_el = self._find_input("year", target)
+                if not month_el or not year_el:
+                    raise FlowError("failed", "没有找到有效期输入框")
+                self._fill_part(month_el, [month, str(int(month))], target, "有效期月")
+                self._fill_part(year_el, [year, year[2:]], target, "有效期年")
+            cvv = self._find_input("cvv", target)
+            if not cvv:
+                raise FlowError("failed", "没有找到 CVV 输入框")
+            self._fill(cvv, card.cvv, "CVV", frame=target, secret=True, digits=True)
+            return "manual"
+        finally:
+            card.number = ""
+            card.cvv = ""
 
     def _frames(self) -> List[Any]:
         try:
@@ -1528,16 +1668,23 @@ class OyunforShop:
                    digits=True, secret=True)
 
     # ------------------------------------------------------------ 提交后：结果 / 3DS
-    def _verify_frame_state(self, ignore: Optional[Dict[str, Any]] = None) -> Optional[Tuple[Any, Dict[str, Any]]]:
+    def _verify_frame_state(self, ignore: Optional[Dict[str, Any]] = None,
+                            same_site_only: bool = False) -> Optional[Tuple[Any, Dict[str, Any]]]:
         """
         在所有 frame 里找验证页面（3DS / 短信确认）
         :param ignore: 点击付款前就已存在的 {frame 地址: 输入框标记}，避免把结算页上的输入框当成验证码框
+        :param same_site_only: 为 True 时只检查与当前主页面严格同源的 frame（如登录验证码），忽略跨域与跨子域 iframe
         """
         otp_sel = ",".join(self.override_selectors("otp_input")) or None
         best = None
         for frame in self._frames():
             try:
-                state = frame.evaluate(JS_VERIFY_STATE, [otp_sel, not self.on_site(frame.url or "")])
+                if getattr(frame, "is_detached", lambda: False)():
+                    continue
+                frame_url = frame.url or ""
+                if same_site_only and not self.same_origin(frame_url):
+                    continue
+                state = frame.evaluate(JS_VERIFY_STATE, [otp_sel, not self.on_site(frame_url)])
             except Exception:  # noqa
                 continue
             if not isinstance(state, dict):
@@ -1581,7 +1728,12 @@ class OyunforShop:
 
     def _outcome_hits(self, frame: Any) -> Tuple[List[Tuple[str, str]], str, List[str]]:
         """返回 frame 里命中的成功/失败文字、地址、兑换码"""
-        url = frame.url or ""
+        try:
+            if getattr(frame, "is_detached", lambda: False)():
+                return [], "", []
+            url = frame.url or ""
+        except Exception:  # noqa
+            return [], "", []
         data = self.page_text(frame)
         text = fold(data.get("text"))
         hits: List[Tuple[str, str]] = []
@@ -1601,6 +1753,8 @@ class OyunforShop:
         otp = {}
         for frame in self._frames():
             try:
+                if getattr(frame, "is_detached", lambda: False)():
+                    continue
                 state = frame.evaluate(JS_VERIFY_STATE, [None, False])
                 if isinstance(state, dict) and state.get("otp"):
                     otp[frame.url] = state["otp"].get("id")
@@ -1612,10 +1766,15 @@ class OyunforShop:
         """检查是否已出现成功/失败页面"""
         baseline = baseline or {"url": "", "hits": set(), "codes": set()}
         for frame in self._frames():
-            url = frame.url or ""
-            if frame is not self.page.main_frame and not self.on_site(url):
+            try:
+                if getattr(frame, "is_detached", lambda: False)():
+                    continue
+                url = frame.url or ""
+                if frame is not self.page.main_frame and not self.on_site(url):
+                    continue
+                hits, url, codes = self._outcome_hits(frame)
+            except Exception:  # noqa
                 continue
-            hits, url, codes = self._outcome_hits(frame)
             same_page = frame is self.page.main_frame and url == baseline.get("url")
             # 点击付款前就出现过的文字（如页脚的「teşekkür ederiz」）在任何页面上都不算结果
             hits = [hit for hit in hits if hit not in baseline.get("hits", set())]
@@ -1691,7 +1850,6 @@ class OyunforShop:
             verify = self._verify_frame_state(ignore=baseline.get("otp"))
             if verify:
                 vframe, vstate = verify
-                # 一律按「需要输入验证码」提醒（提醒里也说明：只在 App 里确认的，确认后会自动继续）
                 kind = "otp"
                 if not vstate.get("otp") and not requested_code:
                     # 有的银行要先点「发送验证码」，输入框才出现
@@ -1707,14 +1865,20 @@ class OyunforShop:
                     verification = verification or kind
                     shot = self.snap(f"verify-{kind}")
                     self.note(f"需要验证（{kind}）")
-                    interaction.verification_needed(kind, vstate.get("snippet", ""), attempts, shot)
+                    snippet = mask_card_text(vstate.get("focus") or vstate.get("snippet", ""))
+                    interaction.verification_needed(kind, snippet, attempts, shot)
                 if pending_code:
                     if vstate.get("otp"):
                         attempts += 1
                         self._submit_otp(vframe, vstate["otp"], pending_code)
                         pending_code = ""
                         last_submit = time.time()
-                        self.snap(f"otp-submitted-{attempts}", html=False)
+                        otp_masks = []
+                        try:
+                            otp_masks.append(vframe.locator(f'[data-mpx="{vstate["otp"]["id"]}"]').first)
+                        except Exception:  # noqa
+                            pass
+                        self.snap(f"otp-submitted-{attempts}", html=False, extra_masks=otp_masks or None)
                         if attempts >= 5:
                             self.note("验证码已提交 5 次")
                     elif not no_input_hint:
@@ -1723,10 +1887,6 @@ class OyunforShop:
                         interaction.verification_feedback("已收到验证码，验证页的输入框出现后会自动填入")
                 elif command == "ok":
                     self.note("用户表示已在 App 中确认，继续等待页面跳转")
-                    found = self.find("otp_submit", frame=vframe, maxLen=30,
-                                      selector="button,input[type=submit],input[type=button],a,[role=button]")
-                    if found and kind != "otp":
-                        self.click(found, frame=vframe, what="继续")
                 if (vstate.get("errorText") and last_submit and time.time() - last_submit > 4
                         and last_submit > last_feedback):
                     last_feedback = time.time()
@@ -1793,13 +1953,16 @@ class OyunforShop:
         :param ready: 银行卡出现了返回 True
         :return: 银行卡是否出现了
         """
-        deadline = time.time() + timeout * self.wait_scale
+        start = time.time()
+        effective_timeout = timeout * self.wait_scale
+        deadline = start + effective_timeout
         seen_at = None
         notified = False
         requested = False
         pending = ""
         last_submit = 0.0
         last_feedback = 0.0
+        last_heartbeat = start
         while True:
             self.adopt_new_page()
             if ready():
@@ -1809,6 +1972,12 @@ class OyunforShop:
             now = time.time()
             if now >= deadline:
                 return False
+            if now - last_heartbeat >= 15:
+                last_heartbeat = now
+                if notified:
+                    self.note(f"仍在等待支付页验证完成（已等待 {now - start:.0f} 秒）")
+                else:
+                    self.note(f"仍在等待支付页加载银行卡表单（已等待 {now - start:.0f}/{effective_timeout:.0f} 秒）")
             command = interaction.poll()
             if command == "cancel" or interaction.cancelled():
                 self.snap("cancelled")
@@ -1869,23 +2038,43 @@ class OyunforShop:
                 return False
             if command and command not in ("ok", "resend"):
                 pending = command
-            verify = None if self._login_form_showing() else self._verify_frame_state()
+            if not self.on_site(self.page.url):
+                return False
+            verify = None if self._login_form_showing() else self._verify_frame_state(same_site_only=True)
             if not verify or not verify[1].get("otp"):
                 return attempts > 0
-            frame, state = verify
+            vframe, state = verify
+            if not self.same_origin(getattr(vframe, "url", "") or ""):
+                return False
             if not notified:
                 shot = self.snap(f"verify-{purpose}")
-                interaction.verification_needed(purpose, state.get("snippet", ""), 0, shot)
+                snippet = mask_card_text(state.get("focus") or state.get("snippet", ""))
+                interaction.verification_needed(purpose, snippet, 0, shot)
                 notified = True
+            if command == "resend":
+                if not self.on_site(self.page.url) or not self.same_origin(getattr(vframe, "url", "") or ""):
+                    return False
+                resend_btn = (self.find("otp_resend", frame=vframe, maxLen=40, selector=BUTTON_SELECTOR)
+                              or self.find("otp_request", frame=vframe, maxLen=40, selector=BUTTON_SELECTOR))
+                if (resend_btn and self.on_site(self.page.url) and self.same_origin(getattr(vframe, "url", "") or "")
+                        and self.click(resend_btn, frame=vframe, what=f"重新发送验证码（{resend_btn.get('text')}）")):
+                    interaction.verification_feedback("已点击重新发送验证码，请查收新的验证码")
+                    self.settle(5)
+                    continue
+                interaction.verification_feedback("当前页面未找到重发按钮，请稍后再试")
             if pending:
+                if not self.on_site(self.page.url) or not self.same_origin(getattr(vframe, "url", "") or ""):
+                    return False
                 attempts += 1
-                self._submit_otp(frame, state["otp"], pending)
+                self._submit_otp(vframe, state["otp"], pending)
                 pending = ""
                 self.settle()
                 self.pause(1.0, 2.0)
+                if not self.on_site(self.page.url):
+                    return False
                 if self.is_logged_in() or attempts >= 3:
                     return True
-                again = self._verify_frame_state()
+                again = self._verify_frame_state(same_site_only=True)
                 if again and again[1].get("errorText") and time.time() - last_feedback > 3:
                     last_feedback = time.time()
                     interaction.verification_feedback("验证码不对或已过期，请重新发送（重新登录可能会发来新的验证码）")
@@ -1960,26 +2149,69 @@ class OyunforShop:
     def _snap_element(self, frame: Any, marker: Dict[str, Any], name: str) -> Optional[Path]:
         if not self.recorder.directory:
             return None
-        self.recorder.index += 1
+        with self.recorder._lock:
+            self.recorder.index += 1
+            idx = self.recorder.index
         try:
             data = frame.locator(f'[data-mpx="{marker["id"]}"]').first.screenshot(timeout=10000)
-            return self.recorder.write(f"{self.recorder.index:02d}-{name}.png", data)
+            with self.recorder._lock:
+                return self.recorder.write(f"{idx:02d}-{name}.png", data)
         except Exception as err:
-            self.note(f"二维码截图失败：{str(err)[:120]}")
+            self.note(f"二维码截图失败：{redact_credentials(str(err))[:120]}")
             return None
 
     def check_codes_in_tab(self, known: Iterable[str], quantity: int, orders_before: Any = None) -> Tuple[List[str], str]:
-        """另开一个标签页去订单页查兑换码（不打扰正在显示的付款页）"""
+        """另开一个标签页去订单页查兑换码（不打扰正在显示的付款页）；当前页面在 Oyunfor 站内时先用快速 fetch"""
         if orders_before is None:
             return [], ""
-        from .api import parse_order_page
+        from .api import JS_FETCH, parse_order_page
+
+        orders_path = self.overrides.get("orders_url") or OYUNFOR_ORDERS_PATH
+        orders_url = self.url(orders_path)
+        if not self.on_site(orders_url):
+            return [], ""
+        if self.on_site(self.page.url or ""):
+            try:
+                res = self.page.evaluate(JS_FETCH, [orders_url, "GET", "", 15000])
+                if isinstance(res, dict) and res.get("status") == 200 and not res.get("mitigated"):
+                    final_url = str(res.get("url") or orders_url)
+                    if (self.on_site(final_url)
+                            and urlparse(final_url).path.rstrip("/") == urlparse(orders_before.url).path.rstrip("/")):
+                        after = parse_order_page(res.get("text") or "", final_url, self.overrides.get("code_regex"))
+                        new = [p for p in after.details if p not in orders_before.details]
+                        if new or after.details or orders_before.details:
+                            if len(new) != 1:
+                                return [], ""
+                            detail_url = self.url(new[0])
+                            dres = self.page.evaluate(JS_FETCH, [detail_url, "GET", "", 15000])
+                            if isinstance(dres, dict) and dres.get("status") == 200 and not dres.get("mitigated"):
+                                d_final = str(dres.get("url") or detail_url)
+                                if (self.on_site(d_final)
+                                        and urlparse(d_final).path.rstrip("/") == new[0].rstrip("/")):
+                                    dpage = parse_order_page(dres.get("text") or "", d_final,
+                                                             self.overrides.get("code_regex"))
+                                    if dpage.reveal_count == 0:
+                                        fresh = [c for c in dpage.codes if c not in known]
+                                        if fresh:
+                                            return (fresh if len(fresh) <= quantity else []), d_final
+                                        return [], ""
+                        else:
+                            if orders_before.reveal_count:
+                                return [], ""
+                            fresh = [c for c in after.codes if c not in known]
+                            if fresh:
+                                return (fresh if len(fresh) <= quantity else []), final_url
+                            if after.reveal_count <= orders_before.reveal_count:
+                                return [], ""
+            except Exception:  # noqa
+                pass
 
         main = self.page
         tab = None
         try:
             tab = self.context.new_page()
             self.page = tab
-            self.goto(self.overrides.get("orders_url") or OYUNFOR_ORDERS_PATH, "已购商品", wait_load=False)
+            self.goto(orders_path, "已购商品", wait_load=False)
             if (not self.on_site() or not self._page_ok()
                     or urlparse(tab.url).path.rstrip("/") != urlparse(orders_before.url).path.rstrip("/")):
                 return [], ""
@@ -2001,7 +2233,7 @@ class OyunforShop:
             self.note(f"查订单失败：{err.message}")
             return [], ""
         except Exception as err:  # noqa
-            self.note(f"查订单失败：{type(err).__name__}: {str(err)[:120]}")
+            self.note(f"查订单失败：{type(err).__name__}: {redact_credentials(str(err))[:120]}")
             return [], ""
         finally:
             self.page = main
@@ -2147,11 +2379,20 @@ class OyunforShop:
                     "el => el.setAttribute('data-mpx-skip', '1')")
             except Exception:  # noqa
                 pass
+            before_codes = set(self.scan_codes())
             if not self.click(found, what=f"显示兑换码（{found.get('text')}）"):
                 break
             clicked += 1
-            self.pause(1.0, 1.8)
-            self.settle(5)
+            deadline = time.time() + 3.0 * self.wait_scale
+            while True:
+                if set(self.scan_codes()) - before_codes:
+                    break
+                if time.time() >= deadline:
+                    break
+                try:
+                    self.page.wait_for_timeout(300)
+                except Exception:  # noqa
+                    time.sleep(0.3)
         return clicked
 
     def collect_detail_codes(self, path: str, known: Iterable[str], quantity: int) -> Tuple[List[str], str]:

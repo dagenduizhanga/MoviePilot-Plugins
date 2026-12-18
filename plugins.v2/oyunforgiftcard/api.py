@@ -26,6 +26,7 @@ from html.parser import HTMLParser
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlencode, urljoin, urlparse
 
+from .browser import redact_credentials
 from .shop import (APPLE_CODE_GROUPED_RE, APPLE_CODE_RE, CATEGORY_PATH, OYUNFOR_CART_PATH, OYUNFOR_ORDERS_PATH,
                    extract_codes, fold, parse_number)
 
@@ -172,6 +173,7 @@ class Cart:
     stock_problem: bool = False         # 购物车里有缺货商品（.stokUyariVer）
     needs_input: bool = False           # 有必须填写的项目（.giftInput）
     url: str = ""
+    currency: str = ""                  # 显式识别到的货币单位（TL / USD / EUR / GBP 等，未标明时为空串）
 
     def find(self, product_id: str) -> Optional[CartItem]:
         for item in self.items:
@@ -250,9 +252,12 @@ class _Collector(HTMLParser):
             return
         if self._skip:
             return
-        if self._open and self._open[-1][0] == tag:
-            _, name, parts = self._open.pop()
-            self.captured.setdefault(name, []).append(" ".join(parts).strip())
+        for idx in range(len(self._open) - 1, -1, -1):
+            if self._open[idx][0] == tag:
+                while len(self._open) > idx:
+                    _, name, parts = self._open.pop()
+                    self.captured.setdefault(name, []).append(" ".join(parts).strip())
+                break
         if tag in ("div", "p", "li", "tr", "br", "h1", "h2", "h3", "h4", "td", "span"):
             self.text_parts.append("\n" if tag != "span" else " ")
 
@@ -305,6 +310,21 @@ def is_challenge(status: int, text: str, headers: Optional[Dict[str, str]] = Non
     return False
 
 
+def _detect_currency(texts: Iterable[str]) -> str:
+    combined = " ".join(texts or ())
+    if not combined.strip():
+        return ""
+    if re.search(r"\$|(?<![a-z])usd(?![a-z])", combined, re.I):
+        return "USD"
+    if re.search(r"€|(?<![a-z])eur(?![a-z])", combined, re.I):
+        return "EUR"
+    if re.search(r"£|(?<![a-z])gbp(?![a-z])", combined, re.I):
+        return "GBP"
+    if re.search(r"₺|(?<![a-z])(?:tl|try)(?![a-z])", combined, re.I):
+        return "TL"
+    return ""
+
+
 def parse_cart_html(html: str, url: str = "") -> Cart:
     """解析购物车页（/sepetim）"""
     cart = Cart(url=url)
@@ -335,6 +355,8 @@ def parse_cart_html(html: str, url: str = "") -> Cart:
             (rows if "removeBasket" in classes else mini).setdefault(key, item)
         if key and tag == "input" and ("adetonChange" in classes or "adetonChange2" in classes or "qty" in classes):
             raw = (attrs.get("value") or "").strip()
+            if not raw:
+                continue
             value = int(raw) if re.fullmatch(r"[0-9]{1,6}", raw) else 0
             qty[key] = value if qty.get(key, value) == value else 0
         if "dfiyat" in classes and attrs.get("data-id"):
@@ -358,15 +380,17 @@ def parse_cart_html(html: str, url: str = "") -> Cart:
         if item.price is None and key in prices:
             item.price = prices[key]
         cart.items.append(item)
-    totals = [value for value in (_money(t) for t in collector.captured.get("genelToplam", [])) if value is not None]
+    total_texts = collector.captured.get("genelToplam", [])
+    discounted_texts = collector.captured.get("indirimgenelToplam", [])
+    totals = [value for value in (_money(t) for t in total_texts) if value is not None]
     if totals:
         cart.total = totals[0]
-    discounted = [value for value in (_money(t) for t in collector.captured.get("indirimgenelToplam", []))
-                  if value is not None]
+    discounted = [value for value in (_money(t) for t in discounted_texts) if value is not None]
     cart.pay_total = discounted[0] if discounted else cart.total
-    # 余额：购物车页脚本里的 var userPrice = parseFloat("1650.00")（没登录时是空串）
-    match = re.search(r"var\s+userPrice\s*=\s*parseFloat\(\s*[\"']([\d.,]*)[\"']\s*\)", source)
-    if match and match.group(1):
+    cart.currency = _detect_currency(discounted_texts + total_texts)
+    # 余额：购物车页脚本里的 var/let/const userPrice = parseFloat("1650.00")（没登录时是空串）
+    match = re.search(r"(?:var|let|const)\s+userPrice\s*=\s*parseFloat\(\s*[\"']?([\d.,]+)[\"']?\s*\)", source)
+    if match:
         cart.balance = parse_number(match.group(1))
     if button_classes is not None:
         if "siparisTamamla" in button_classes:
@@ -478,10 +502,19 @@ def page_codes(html: str, custom: Optional[str] = None) -> List[str]:
     return parse_order_page(html, "", custom).codes
 
 
-def sanitize_page(html: str) -> str:
-    """存诊断文件前去掉兑换码、像卡号的长数字和输入框里的值"""
+def sanitize_page(html: str, custom_regex: Optional[str] = None) -> str:
+    """存诊断文件前去掉兑换码、像卡号的长数字、凭据 URL 和输入框里的值"""
     text = re.sub(r'(<input\b[^>]*?\bvalue=")([^"]*)(")', r"\1***\3", html or "", flags=re.I)
     text = re.sub(r"(<input\b[^>]*?\bvalue=')([^']*)(')", r"\1***\3", text, flags=re.I)
+    text = re.sub(r"(<input\b[^>]*?\bvalue=)([^\s\"'>][^\s>]*)", r"\1***", text, flags=re.I)
+    text = re.sub(r"(<textarea\b[^>]*>)(.*?)(</textarea>)", r"\1***\3", text, flags=re.I | re.S)
+    text = redact_credentials(text)
+    if isinstance(custom_regex, str) and custom_regex and len(custom_regex) <= 512:
+        try:
+            compiled = re.compile(custom_regex)
+            text = compiled.sub("[code]", text)
+        except (re.error, OverflowError, RecursionError, TypeError, ValueError):
+            pass
     text = APPLE_CODE_RE.sub("[code]", text)
     text = APPLE_CODE_GROUPED_RE.sub("[code]", text)
     return re.sub(r"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)", "[redacted]", text)
@@ -668,11 +701,20 @@ class PageTransport:
                     return Reply(status=response.status, url=response.url, text=response.text(), headers=response.headers)
                 finally:
                     response.dispose()
-            result = self._page().evaluate(JS_FETCH, [url, method, urlencode(data or {}), timeout_ms])
+            try:
+                result = self._page().evaluate(JS_FETCH, [url, method, urlencode(data or {}), timeout_ms])
+            except Exception:
+                if self._tab is not None:
+                    try:
+                        self._tab.close()
+                    except Exception:  # noqa
+                        pass
+                    self._tab = None
+                raise
         except Exception as err:  # noqa
             raise TransportError(f"浏览器请求中断（{type(err).__name__}）") from err
         if not isinstance(result, dict) or not result.get("status"):
-            raise TransportError(str((result or {}).get("error") or "浏览器里的请求失败"))
+            raise TransportError(redact_credentials(str((result or {}).get("error") or "浏览器里的请求失败")))
         headers = {"cf-mitigated": result.get("mitigated") or "", "retry-after": result.get("retry") or ""}
         return Reply(status=int(result["status"]), url=str(result.get("url") or url), text=result.get("text") or "",
                      headers=headers)
@@ -705,6 +747,7 @@ class OyunforApi:
         self.sleep = time.sleep
         # 最近一次读到的页面（出错时存进诊断记录）
         self.pages: Dict[str, str] = {}
+        self.last_cart: Optional[Cart] = None
 
     @property
     def via(self) -> str:
@@ -769,11 +812,14 @@ class OyunforApi:
         reply = self._send("GET", path)
         self.pages["cart"] = reply.text
         if LOGIN_PATH_RE.search(urlparse(reply.url).path or ""):
-            return Cart(logged_in=False, url=reply.url)
+            cart = Cart(logged_in=False, url=reply.url)
+            self.last_cart = cart
+            return cart
         if not 200 <= reply.status < 300:
             raise SiteError(f"打开购物车失败（HTTP {reply.status}）")
         cart = parse_cart_html(reply.text, reply.url)
         self.csrf = cart.csrf
+        self.last_cart = cart
         return cart
 
     def catalog(self, path: str = "") -> List[Dict[str, Any]]:
@@ -863,6 +909,7 @@ class OyunforApi:
         for attempt in range(2):
             left = [item for item in cart.items if item.product_id != str(keep)]
             if not left:
+                self.last_cart = cart
                 return removed
             for item in left:
                 ok, message = self.remove(item.key, item.product_type)
@@ -872,6 +919,7 @@ class OyunforApi:
                 elif message and message not in replies:
                     replies.append(message)
             cart = self.cart()
+            self.last_cart = cart
             still = [item for item in cart.items if item.product_id != str(keep)]
             if not still:
                 return removed
@@ -881,6 +929,7 @@ class OyunforApi:
                 if callable(drop) and drop("InBasket"):
                     self.log("检测到残留的 InBasket Cookie，已清理并重新核对购物车")
                     cart = self.cart()
+                    self.last_cart = cart
                     if not cart.items:
                         return removed
         left = [item for item in cart.items if item.product_id != str(keep)]
@@ -889,6 +938,7 @@ class OyunforApi:
             self.log(f"清空购物车核对失败：剩余 {names}；最后一次删除接口：{last_detail}")
             raise SiteError(f"购物车里的 {names} 删不掉" + (f"（网站回复：{'；'.join(replies)}）" if replies else ""),
                             "clear")
+        self.last_cart = cart
         return removed
 
     # ------------------------------------------------------------ 下单

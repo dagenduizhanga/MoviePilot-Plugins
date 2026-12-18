@@ -131,7 +131,9 @@ class _WarmSession:
         self.inbox: "queue.Queue[PurchaseRequest]" = queue.Queue()
         self.lock = threading.Lock()
         self.state = "starting"   # starting / used / closed
+        self.fallback_claimed = False
         self.cancel = threading.Event()
+        self.done = threading.Event()
 
     def close(self) -> bool:
         """不用了：还没被用上就标记关闭，返回 True"""
@@ -190,7 +192,7 @@ class _PluginInteraction(Interaction):
             value = self.job.inbox.get_nowait()
         except queue.Empty:
             return None
-        if value not in ("ok", "cancel"):
+        if value not in ("ok", "cancel", "resend"):
             self.plugin.send(self.job.reply, "【Oyunfor 验证】", "已收到验证码，正在提交……", force=True)
         return value
 
@@ -206,7 +208,7 @@ class OyunforGiftCard(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/dagenduizhanga/MoviePilot-Plugins/main/icons/oyunforgiftcard.png"
     # 插件版本
-    plugin_version = "2.1.0"
+    plugin_version = "2.2.0"
     # 插件作者
     plugin_author = "dagenduizhanga"
     # 作者主页
@@ -258,18 +260,28 @@ class OyunforGiftCard(_PluginBase):
     _job: Optional[_Job] = None
     _vault: Optional[Vault] = None
     _secure_tokens: Optional[Dict[str, float]] = None
+    _token_lock: Optional[threading.Lock] = None
+    _rate_hits: Optional[Dict[str, List[float]]] = None
+    _timer_lock = threading.Lock()
+    _keepalive_timer: Optional[threading.Timer] = None
+    _overrides: Optional[Dict[str, Any]] = None
+    _overrides_raw: str = ""
     _confirm_lock = threading.Lock()
     _confirmations: Optional[dict] = None
     _pending_history: Tuple[dict, ...] = ()
 
     def init_plugin(self, config: dict = None):
         self.stop_warmup()
+        self._cancel_keepalive_timer()
         with self._confirm_lock:
             self._confirmations = {}
         if self._lock is None:
             self._lock = threading.Lock()
+        if self._token_lock is None:
+            self._token_lock = threading.Lock()
         if self._secure_tokens is None:
             self._secure_tokens = {}
+        self._rate_hits = {}
         self._vault = Vault(self.get_data_path(), aad=self.__class__.__name__)
         config = config or {}
         self._enabled = bool(config.get("enabled"))
@@ -299,7 +311,9 @@ class OyunforGiftCard(_PluginBase):
         self._keep_runs = self._int(config.get("keep_runs"), 10, 1, 100)
         self._history_days = self._int(config.get("history_days"), 180, 7, 3650)
 
-        _, error = load_overrides(self._selectors)
+        overrides, error = load_overrides(self._selectors)
+        self._overrides = overrides
+        self._overrides_raw = self._selectors
         if error:
             logger.warning(f"Oyunfor：{error}")
 
@@ -470,28 +484,65 @@ class OyunforGiftCard(_PluginBase):
                 self.save_data("history", history)
         return need_save
 
+    @staticmethod
+    def _redact_proxy_creds(text: Any) -> str:
+        return re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/@'\"]+@+", r"\1***@", str(text or ""))
+
+    def _get_token_lock(self) -> threading.Lock:
+        if self._token_lock is None:
+            self._token_lock = threading.Lock()
+        return self._token_lock
+
+    @staticmethod
+    def _client_ip(request: Optional[Request]) -> str:
+        client = getattr(request, "client", None)
+        host = getattr(client, "host", None) if client is not None else None
+        return str(host or "unknown")
+
+    def _allow_secure_request(self, request: Optional[Request], limit: int = 30, window: float = 60.0) -> bool:
+        ip = self._client_ip(request)
+        now = time.monotonic()
+        cutoff = now - window
+        with self._get_token_lock():
+            if self._rate_hits is None:
+                self._rate_hits = {}
+            hits = [ts for ts in self._rate_hits.get(ip, []) if ts > cutoff]
+            if len(hits) >= limit:
+                self._rate_hits[ip] = hits
+                return False
+            hits.append(now)
+            self._rate_hits[ip] = hits
+            if len(self._rate_hits) > 256:
+                self._rate_hits = {k: v for k, v in self._rate_hits.items() if v and v[-1] > cutoff}
+            return True
+
     def _issue_secure_token(self) -> str:
         now = time.time()
-        tokens = {k: v for k, v in (self._secure_tokens or {}).items() if v > now}
-        token = secrets.token_urlsafe(32)
-        tokens[token] = now + SECURE_TOKEN_TTL
-        # 最多保留 5 个有效链接
-        self._secure_tokens = dict(sorted(tokens.items(), key=lambda item: item[1])[-5:])
+        with self._get_token_lock():
+            tokens = {k: v for k, v in (self._secure_tokens or {}).items() if v > now}
+            token = secrets.token_urlsafe(32)
+            tokens[token] = now + SECURE_TOKEN_TTL
+            # 最多保留 15 个有效链接
+            self._secure_tokens = dict(sorted(tokens.items(), key=lambda item: item[1])[-15:])
         return token
 
     def _check_secure_token(self, token: str, consume: bool) -> bool:
         now = time.time()
-        tokens = self._secure_tokens or {}
-        for known, expires in list(tokens.items()):
-            if expires <= now:
-                tokens.pop(known, None)
-                continue
-            if token and secrets.compare_digest(token, known):
-                if consume:
-                    # dict.pop 是原子的：两个请求同时作废同一个令牌，只有一个拿得到
-                    return tokens.pop(known, None) is not None
-                return True
-        return False
+        with self._get_token_lock():
+            tokens = self._secure_tokens
+            if tokens is None:
+                tokens = {}
+                self._secure_tokens = tokens
+            for known, expires in list(tokens.items()):
+                if expires <= now:
+                    tokens.pop(known, None)
+                    continue
+                if token and secrets.compare_digest(token, known):
+                    if consume:
+                        # dict.pop 是原子的：两个请求同时作废同一个令牌，只有一个拿得到
+                        return tokens.pop(known, None) is not None
+                    return True
+            return False
 
     def _read_run_file(self, path: Optional[Path]) -> Optional[bytes]:
         if not path:
@@ -562,7 +613,7 @@ class OyunforGiftCard(_PluginBase):
             title = "【Oyunfor 登录验证】需要验证码"
             lines = ["Cookie 失效了，插件正在用账号密码登录，Oyunfor 发了一个验证码（通常在你的邮箱里）。",
                      f"👉 收到后{how}"]
-            buttons = [[cancel]]
+            buttons = [[resend, cancel]]
         elif kind == "gateway":
             title = "【Oyunfor 支付页验证】需要验证码（还没付款）"
             lines = ["PayTR 要先验证一下才显示你保存的银行卡，这一步还没有付款。",
@@ -570,6 +621,13 @@ class OyunforGiftCard(_PluginBase):
                      f"👉 收到后{how}",
                      "没收到就点「重新发送验证码」。"]
             buttons = [[resend, cancel]]
+        elif kind == "app":
+            title = "【Oyunfor 付款验证】请在银行 App 确认"
+            lines = ["银行需要你在手机银行 App 里点击确认这笔交易。",
+                     "确认后页面通常会自动继续；如果页面没有自动跳转，可点击下方「✅ 已在 App 确认」。",
+                     f"如果页面改成了输入验证码，也可以{how}。"]
+            buttons = [[{"text": "✅ 已在 App 确认", "callback_data": f"[PLUGIN]{plugin_id}|approved"}],
+                       [resend, cancel]]
         else:
             title = "【Oyunfor 付款验证】需要输入验证码"
             lines = ["银行会把验证码发到你的手机（短信 / App 里显示）。",
@@ -684,6 +742,26 @@ class OyunforGiftCard(_PluginBase):
     def busy(self) -> bool:
         return self._job is not None
 
+    @staticmethod
+    def _extract_verification_code(raw: str) -> Optional[str]:
+        value = (raw or "").strip()
+        if not value or value.lower() in ("ok", "done", "yes", "approved", "已确认", "确认", "resend", "cancel"):
+            return None
+        prefixed = re.match(r"^(?:验证码|校验码|动态码|code|otp|kod|pin)[\s:：=\-]+([0-9A-Za-z]{3,12})$", value, re.I)
+        if prefixed:
+            return prefixed.group(1)
+        if re.fullmatch(r"[0-9]+(?:[\s-][0-9]+)*", value):
+            digits = re.sub(r"[\s-]", "", value)
+            if 3 <= len(digits) <= 12:
+                return digits
+            return None
+        if re.fullmatch(r"[0-9A-Za-z]{3,12}", value):
+            return value
+        matches = re.findall(r"(?<!\d)\d{3,12}(?!\d)", value)
+        if len(matches) == 1:
+            return matches[0]
+        return None
+
     def submit_code(self, raw: str) -> Tuple[bool, str]:
         """接收用户的验证码 / 确认"""
         job = self._job
@@ -695,8 +773,8 @@ class OyunforGiftCard(_PluginBase):
             if job.waiting == "binance":
                 return True, "好的，正在去订单页确认付款，查到兑换码后马上推送给你"
             return True, "好的，继续等待页面跳转"
-        digits = re.sub(r"[\s-]", "", value)
-        if not re.fullmatch(r"[0-9A-Za-z]{3,12}", digits):
+        digits = self._extract_verification_code(value)
+        if not digits:
             return False, "验证码格式不对（应为 3~12 位数字或字母）"
         job.inbox.put(digits)
         return True, "验证码已提交" if job.waiting else "验证码已收下，出现验证页后会自动填入"
@@ -755,12 +833,20 @@ class OyunforGiftCard(_PluginBase):
         # /oyunfor 250 与菜单说明保持一致：只买 1 张，不继承定时任务的多张设置。
         return amount, url, quantity or (1 if amount or url else 0), force_dry, ""
 
-    def _start_worker(self, target, *args, name: str) -> bool:
+    def _start_worker(self, target, *args, name: str, on_release=None) -> bool:
         """调用方已持有任务锁。启动失败或整个后台任务（含结果落库）结束才释放。"""
+        released = False
+
         def release():
+            nonlocal released
+            if released:
+                return
+            released = True
             self._job = None
             self._warm = None
             self._lock.release()
+            if on_release is not None:
+                on_release()
 
         def run():
             try:
@@ -813,14 +899,30 @@ class OyunforGiftCard(_PluginBase):
         if product_url and product_url.rstrip("/") == DEFAULT_PRODUCT_URL:
             product_url = ""
         warm = self._warm
+        if warm is not None:
+            if not warm.lock.acquire(blocking=False):
+                return False, "已有任务在进行中，请稍后再试"
+            if warm.state == "starting":
+                pass
+            elif warm.state == "closed" and not warm.fallback_claimed:
+                warm.fallback_claimed = True
+                warm.lock.release()
+                warm.done.wait(timeout=1.0)
+                warm = None
+            else:
+                warm.lock.release()
+                return False, "已有任务在进行中，请稍后再试"
+        if warm is None:
+            if not self._lock.acquire(blocking=False):
+                return False, "已有任务在进行中，请稍后再试"
         # 预热线程已经持有任务锁，此时只需锁住交接。保留名额后再读一次最新历史和去重记录。
         guard = warm.lock if warm is not None else self._lock
-        if not guard.acquire(blocking=False):
-            return False, "已有任务在进行中，请稍后再试"
         handed_off = False
         try:
+            if warm is None and self._job is not None:
+                return False, "已有任务在进行中，请稍后再试"
             if warm is not None and warm.state != "starting":
-                return False, "已有任务在进行中或预热已关闭，请稍后再试"
+                return False, "已有任务在进行中，请稍后再试"
             if not dry_run and self._daily_limit and self.today_spent_count() >= self._daily_limit:
                 return False, f"今天已达到每日上限 {self._daily_limit} 次（含待核实订单）"
             quick_item = self._quick_item(amount) if self._quick_mode and amount and not product_url else None
@@ -904,7 +1006,10 @@ class OyunforGiftCard(_PluginBase):
                 recorder.note("分类页上没读到商品编号，保留上次保存的")
             self._save_state(session, keep=True)
         except Exception as err:  # noqa
-            logger.warning(f"Oyunfor：刷新商品编号失败 - {type(err).__name__}: {str(getattr(err, 'message', err))[:160]}")
+            logger.warning(
+                f"Oyunfor：刷新商品编号失败 - {type(err).__name__}: "
+                f"{self._redact_proxy_creds(getattr(err, 'message', err))[:160]}"
+            )
         finally:
             if session:
                 session.close()
@@ -924,7 +1029,7 @@ class OyunforGiftCard(_PluginBase):
             return
         warm = _WarmSession(_Job("purchase", "按钮", reply), estimated)
         self._warm = warm
-        self._start_worker(self._warm_worker, warm, name=f"oyunfor-warm-{warm.job.id}")
+        self._start_worker(self._warm_worker, warm, name=f"oyunfor-warm-{warm.job.id}", on_release=warm.done.set)
 
     def stop_warmup(self):
         warm = self._warm
@@ -944,7 +1049,7 @@ class OyunforGiftCard(_PluginBase):
             if not warm.cancel.is_set():
                 prepared = prepare(session, open_browser=self._pay_mode != "balance", estimated_total=warm.estimated_total)
         except Exception as err:  # noqa
-            recorder.note(f"预热没成功（不影响购买，购买时会重新连接）：{type(err).__name__}: {str(err)[:120]}")
+            recorder.note(f"预热没成功（不影响购买，购买时会重新连接）：{type(err).__name__}: {self._redact_proxy_creds(err)[:120]}")
             prepared = None
         request = None
         deadline = time.monotonic() + WARM_TTL
@@ -967,7 +1072,8 @@ class OyunforGiftCard(_PluginBase):
             shutil.rmtree(self.get_data_path() / "runs" / job.id, ignore_errors=True)
             logger.info("Oyunfor：预热的连接没用上，已关闭")
             return
-        self._warm = None
+        if self._warm is warm:
+            self._warm = None
         handover = {"recorder": recorder, "creds": creds, "prepared": prepared, "session": session}
         self._purchase_worker(job, request, handover=handover)
 
@@ -984,7 +1090,8 @@ class OyunforGiftCard(_PluginBase):
             stage = {"binance": "等你用币安付款", "login": "等待登录验证码", "otp": "等待银行卡验证"}.get(
                 job.waiting, job.stage)
             return True, f"任务进行中（{elapsed} 秒）\n{stage}"
-        if self._warm is not None:
+        warm = self._warm
+        if warm is not None and warm.state == "starting":
             return True, "正在为你预热，等待确认购买。购物车尚未修改"
         if not self._lock.acquire(blocking=False):
             return False, "已有任务在进行中，请稍后再试"
@@ -992,7 +1099,24 @@ class OyunforGiftCard(_PluginBase):
         self._job = job
         if not self._start_worker(self._check_worker, job, name=f"oyunfor-check-{job.id}"):
             return False, "无法启动账户检查，请稍后再试"
-        return True, "正在检查 Oyunfor 登录状态和余额……"
+        parts = ["正在检查 Oyunfor 登录状态和余额……"]
+        try:
+            cached = self.get_data("account") or {}
+            if isinstance(cached, dict) and cached:
+                logged_val = cached.get("logged_in")
+                state = "已登录" if logged_val is True else ("未登录" if logged_val is False else "未知")
+                bal = cached.get("balance")
+                bal_str = f"，上次余额 {bal:.2f} TL" if isinstance(bal, (int, float)) else ""
+                when = f"（{cached.get('time')}）" if cached.get("time") else ""
+                parts.append(f"本地缓存：{state}{bal_str}{when}")
+            history = self._history()
+            if self._daily_limit:
+                parts.append(f"今日已下单（含待核实）：{self.today_spent_count(history)}/{self._daily_limit}")
+            else:
+                parts.append(f"今日已下单（含待核实）：{self.today_spent_count(history)} 次")
+        except Exception:  # noqa
+            pass
+        return True, "\n".join(parts)
 
     # ------------------------------------------------------------------ 连接（直连 + 需要时才启动的浏览器）
     def _run_dir(self, job: _Job) -> Path:
@@ -1008,7 +1132,7 @@ class OyunforGiftCard(_PluginBase):
         try:
             data = json.loads(self._vault.read_file(path, purpose="session").decode("utf-8"))
         except (VaultError, ValueError) as err:
-            recorder.note(f"上次的登录状态无法解密，已丢弃：{err}")
+            recorder.note(f"上次的登录状态无法解密，已丢弃：{self._redact_proxy_creds(err)}")
             path.unlink(missing_ok=True)
             return None, ""
         host = urlparse(self._base_url).hostname or ""
@@ -1034,7 +1158,12 @@ class OyunforGiftCard(_PluginBase):
             cookies = [{"name": name, "value": value, "domain": cookie_domain_for(name, host), "path": "/"}
                        for name, value in parse_cookie(creds.get("cookie")).items()
                        if not (self._clear_cart and name.lower() == "inbasket")]
-        overrides, _ = load_overrides(self._selectors)
+        if self._overrides is None or self._overrides_raw != self._selectors:
+            overrides, _ = load_overrides(self._selectors)
+            self._overrides = overrides
+            self._overrides_raw = self._selectors
+        else:
+            overrides = self._overrides
         proxy = self._proxy_address()
 
         def make_http() -> HttpTransport:
@@ -1191,7 +1320,9 @@ class OyunforGiftCard(_PluginBase):
                 if session is not None:
                     session.close()
         except Exception as err:
-            message = getattr(err, "message", None) or f"{type(err).__name__}: {str(err)[:200]}"
+            raw_msg = getattr(err, "message", None)
+            message = self._redact_proxy_creds(raw_msg) if raw_msg else f"{type(err).__name__}: {self._redact_proxy_creds(err)}"
+            message = message[:200]
             logger.error(f"Oyunfor：检查账户异常 - {message}")
             info = {"logged_in": None, "balance": None, "message": message}
         finally:
@@ -1436,7 +1567,7 @@ class OyunforGiftCard(_PluginBase):
         go = "dry" if self._dry_run else "buy"
         rows = [
             [{"text": f"{'✓ ' if q == quantity else ''}{q} 张", "callback_data": f"[PLUGIN]{plugin_id}|pick:{amount}:{q}"}
-             for q in (1, 2, 3)],
+             for q in (1, 2, 3, 5)],
             [{"text": f"✅ 购买 {amount} TL × {quantity}" if go == "buy" else f"🧪 演练 {amount} TL × {quantity}",
               "callback_data": f"[PLUGIN]{plugin_id}|{go}:{amount}:{quantity}:{stamp}"}],
             [{"text": "🧪 只演练", "callback_data": f"[PLUGIN]{plugin_id}|dry:{amount}:{quantity}:{stamp}"},
@@ -1593,7 +1724,7 @@ class OyunforGiftCard(_PluginBase):
         if str(data.get("userid")) != str(reply.get("userid")):
             return
         text = str(data.get("text") or "").strip()
-        if re.fullmatch(r"[0-9A-Za-z]{3,12}", re.sub(r"[\s-]", "", text)) or text in ("取消", "退出"):
+        if self._extract_verification_code(text) or text in ("取消", "退出"):
             self.handle_text_code(reply, text)
 
     def get_api(self) -> List[Dict[str, Any]]:
@@ -1620,6 +1751,8 @@ class OyunforGiftCard(_PluginBase):
         return {key: value.get("hint", "") for key, value in self._secret_meta().items()}
 
     def api_secure_form(self, request: Request, t: str = ""):
+        if not self._allow_secure_request(request):
+            return self._html(render_error("请求过于频繁，请稍后再试"), 429)
         if not self._vault or not self._vault.ready:
             return self._html(render_error(self._vault.status_text() if self._vault else "插件未初始化"), 403)
         if not self._check_secure_token(t, consume=False):
@@ -1627,6 +1760,8 @@ class OyunforGiftCard(_PluginBase):
         return self._html(render_form(t, self._saved_hints(), [], request.url.scheme != "https"))
 
     async def api_secure_submit(self, request: Request):
+        if not self._allow_secure_request(request):
+            return self._html(render_error("请求过于频繁，请稍后再试"), 429)
         form = await request.form()
         token = str(form.get("t") or "")
         if not self._vault or not self._vault.ready:
@@ -1700,6 +1835,7 @@ class OyunforGiftCard(_PluginBase):
                     continue
                 name = item.name[:-4] if item.name.endswith(".enc") else item.name
                 zf.writestr(f"{target.name}/{name}", data)
+        logger.info(f"Oyunfor：导出诊断包 {target.name}")
         return Response(buffer.getvalue(), media_type="application/zip",
                         headers={"Content-Disposition": f'attachment; filename="oyunfor-{target.name}.zip"',
                                  "Cache-Control": "no-store"})
@@ -1810,6 +1946,21 @@ class OyunforGiftCard(_PluginBase):
         self._job = job
         self._start_worker(self._keepalive_worker, job, attempt, name=f"oyunfor-keepalive-{job.id}")
 
+    def _cancel_keepalive_timer(self):
+        lock = getattr(self, "_timer_lock", None)
+        if lock is not None:
+            with lock:
+                timer = getattr(self, "_keepalive_timer", None)
+                self._keepalive_timer = None
+        else:
+            timer = getattr(self, "_keepalive_timer", None)
+            self._keepalive_timer = None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:  # noqa
+                pass
+
     def _retry_keepalive(self, attempt: int, delay: int, reason: str):
         if attempt >= KEEPALIVE_MAX_TRIES:
             logger.info(f"Oyunfor：{reason}，这次的 Cookie 检查先不做了")
@@ -1817,7 +1968,19 @@ class OyunforGiftCard(_PluginBase):
         logger.info(f"Oyunfor：{reason}，{max(1, delay // 60)} 分钟后再检查 Cookie")
         timer = threading.Timer(delay, self.run_keepalive, kwargs={"attempt": attempt + 1})
         timer.daemon = True
-        timer.start()
+        lock = getattr(self, "_timer_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._timer_lock = lock
+        with lock:
+            prev = getattr(self, "_keepalive_timer", None)
+            self._keepalive_timer = timer
+            if prev is not None:
+                try:
+                    prev.cancel()
+                except Exception:  # noqa
+                    pass
+            timer.start()
 
     def _keepalive_worker(self, job: _Job, attempt: int):
         recorder = StepRecorder(None, lambda text: logger.info(f"Oyunfor：{text}"))
@@ -1841,8 +2004,9 @@ class OyunforGiftCard(_PluginBase):
                 # 登录状态已失效：丢掉保存的状态，下次用安全录入里的 Cookie 重新开始
                 self._save_state(session, keep=False)
         except Exception as err:  # noqa
-            message = getattr(err, "message", None) or f"{type(err).__name__}: {str(err)[:160]}"
-            info = {"logged_in": None, "balance": None, "message": message}
+            raw_msg = getattr(err, "message", None)
+            message = self._redact_proxy_creds(raw_msg) if raw_msg else f"{type(err).__name__}: {self._redact_proxy_creds(err)}"
+            info = {"logged_in": None, "balance": None, "message": message[:160]}
         finally:
             creds = {}
             if session is not None:
@@ -1888,14 +2052,30 @@ class OyunforGiftCard(_PluginBase):
                                                   "text": text, "style": "white-space: pre-line"}}]}]}]
         token = self._issue_secure_token()
         url = f"/api/v1/plugin/{self.__class__.__name__}/secure?t={token}"
-        hints = self._saved_hints()
-        labels = dict((key, label) for key, label, _ in FIELDS)
-        saved = "；".join(f"{labels[key]} {hint}" for key, hint in hints.items() if hint) or "还没有保存任何内容"
+        blob = self.get_data("vault")
+        vault_mismatch = False
+        if blob:
+            try:
+                vault.decrypt(blob, purpose="secrets")
+            except VaultError:
+                vault_mismatch = True
+        if vault_mismatch:
+            alert = {
+                "type": "warning", "variant": "tonal", "density": "compact",
+                "text": (f"⚠️ 检测到 {ENV_NAME} 已变更或与加密数据不匹配，之前保存的账号、Cookie、银行卡已无法解密。"
+                         "请点击右侧「安全录入」重新填写。")
+            }
+        else:
+            hints = self._saved_hints()
+            labels = dict((key, label) for key, label, _ in FIELDS)
+            saved = "；".join(f"{labels[key]} {hint}" for key, hint in hints.items() if hint) or "还没有保存任何内容"
+            alert = {
+                "type": "success", "variant": "tonal", "density": "compact",
+                "text": f"🔐 {vault.status_text()}。已保存：{saved}"
+            }
         return [{"component": "VRow", "content": [
             {"component": "VCol", "props": {"cols": 12, "md": 8}, "content": [
-                {"component": "VAlert", "props": {
-                    "type": "success", "variant": "tonal", "density": "compact",
-                    "text": f"🔐 {vault.status_text()}。已保存：{saved}"}}]},
+                {"component": "VAlert", "props": alert}]},
             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                 {"component": "VBtn", "props": {"href": url, "target": "_blank", "color": "primary", "block": True,
                                                 "variant": "tonal", "prepend-icon": "mdi-lock"},
@@ -2021,6 +2201,24 @@ class OyunforGiftCard(_PluginBase):
             blocks.append({"component": "VAlert", "props": {
                 "type": "error", "variant": "tonal", "class": "mb-3",
                 "text": f"没有可用的加密口令（{ENV_NAME}），插件不能保存或使用账号信息。请打开插件设置查看说明。"}})
+        all_history = self._history()
+        account = self.get_data("account") or {}
+        now_dt = self._now()
+        month_prefix = now_dt.strftime("%Y-%m")
+        today_count = self.today_spent_count(all_history)
+        limit_text = f"{today_count}/{self._daily_limit}" if self._daily_limit else f"{today_count}/不限"
+        month_success = [
+            item for item in all_history
+            if str(item.get("date", "")).startswith(month_prefix)
+            and item.get("code") == "success" and not item.get("dry_run")
+        ]
+        month_total = sum(float(item.get("total") or 0) for item in month_success)
+        acc_balance = account.get("balance")
+        bal_summary = f"{acc_balance:.2f} TL" if isinstance(acc_balance, (int, float)) else "未知"
+        blocks.append({"component": "VAlert", "props": {
+            "type": "info", "variant": "tonal", "density": "compact", "class": "mb-3",
+            "text": f"今日已用：{limit_text} ｜ 本月成功：{len(month_success)} 笔（{month_total:.2f} TL） ｜ 最近余额：{bal_summary}",
+        }})
         job = self._job
         if job:
             if job.waiting == "binance":
@@ -2039,7 +2237,6 @@ class OyunforGiftCard(_PluginBase):
             blocks.append({"component": "VAlert", "props": {
                 "type": "info", "variant": "tonal", "class": "mb-3",
                 "text": f"任务进行中（{job.trigger}，已运行 {int(time.monotonic() - job.started)} 秒）：{job.stage}"}})
-        account = self.get_data("account") or {}
         if account:
             state = {True: "已登录", False: "未登录（Cookie 失效）"}.get(account.get("logged_in"), "未确认")
             balance = account.get("balance")
@@ -2052,22 +2249,24 @@ class OyunforGiftCard(_PluginBase):
             Path(self.get_data("last_screenshot")) if self.get_data("last_screenshot") else None)
         if shot:
             blocks += self._image_block(shot, f"最近一次截图：{shot.parent.name}/{shot.name.replace('.enc', '')}")
-        history = sorted(self._history(), key=lambda item: item.get("date", ""), reverse=True)
+        history = sorted(all_history, key=lambda item: item.get("date", ""), reverse=True)
         if not history:
             blocks.append({"component": "VAlert", "props": {
                 "type": "info", "variant": "tonal",
                 "text": f"暂无记录。先保持「演练模式」，打开「立即购买一次」保存，或在消息渠道发送 {self._cmd('')}（弹出面额按钮）。"}})
             return blocks
         rows = []
-        for item in history[:80]:
+        for idx, item in enumerate(history[:80]):
             codes = item.get("codes") or []
-            if item.get("codes_enc") and self._vault and self._vault.ready:
+            if idx < 30 and item.get("codes_enc") and self._vault and self._vault.ready:
                 try:
                     codes = self._vault.decrypt(item["codes_enc"], purpose="codes") or []
                 except VaultError:
                     codes = item.get("codes_masked") or ["（无法解密）"]
             elif item.get("codes_masked"):
                 codes = item["codes_masked"]
+            elif item.get("codes_enc"):
+                codes = ["（历史加密）"]
             total = item.get("total")
             rows.append({"component": "tr", "content": [
                 {"component": "td", "props": {"class": "text-no-wrap"}, "text": item.get("date", "")},
@@ -2092,5 +2291,6 @@ class OyunforGiftCard(_PluginBase):
         return blocks
 
     def stop_service(self):
-        # 正在等待验证的任务不在这里中断：保存配置也会调用到这里；只关掉还没用上的预热浏览器
+        # 正在等待验证的任务不在这里中断：保存配置也会调用到这里；只关掉还没用上的预热浏览器和保活重试定时器
         self.stop_warmup()
+        self._cancel_keepalive_timer()

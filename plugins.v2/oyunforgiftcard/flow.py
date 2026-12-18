@@ -15,11 +15,12 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
-from .api import (FACE_NAME_RE, Cart, ChallengeError, HttpTransport, OyunforApi, OrderPage, OrderReply, PageTransport,
-                  SiteDownError, SiteError, TransportError, clean_cookies, find_custom_item, parse_cart_html, sanitize_page)
-from .browser import clear_browser_cookie
+from .api import (FACE_NAME_RE, RANGE_NAME_RE, Cart, ChallengeError, HttpTransport, OyunforApi, OrderPage, OrderReply,
+                  PageTransport, SiteDownError, SiteError, TransportError, clean_cookies, find_custom_item,
+                  parse_cart_html, sanitize_page)
+from .browser import clear_browser_cookie, redact_credentials
 from .shop import (CATEGORY_PATH, GATEWAY_WAIT, OUT_CANCELLED, OUT_FAILED, OUT_SUCCESS, OUT_TIMEOUT, OYUNFOR_CART_PATH,
                    FlowError, Interaction, OyunforShop, Product, PurchaseRequest, PurchaseResult, StepRecorder,
                    fold, parse_catalog)
@@ -188,7 +189,7 @@ class Session:
                                           retry_scale=self.retry_scale)
                     self.api.sleep = self.retry_sleep
                 except Exception as err:  # noqa
-                    self.note(f"直连初始化失败，改用浏览器：{type(err).__name__}: {str(err)[:120]}")
+                    self.note(f"直连初始化失败，改用浏览器：{type(err).__name__}: {redact_credentials(str(err))[:120]}")
                     self.http = None
             if self.api is None:
                 self.use_browser()
@@ -229,12 +230,16 @@ class Session:
         """把最近读到的页面（去掉敏感内容）存进加密的诊断记录"""
         if not self.api or not self.recorder.directory:
             return
+        custom = self.overrides.get("code_regex")
         for name, html in list(self.api.pages.items()):
             if not html:
                 continue
-            self.recorder.index += 1
             try:
-                self.recorder.write(f"{self.recorder.index:02d}-{tag}-{name}.html", sanitize_page(html).encode("utf-8"))
+                payload = sanitize_page(html, custom).encode("utf-8")
+                with self.recorder._lock:
+                    self.recorder.index += 1
+                    idx = self.recorder.index
+                    self.recorder.write(f"{idx:02d}-{tag}-{name}.html", payload)
             except Exception:  # noqa
                 pass
 
@@ -359,10 +364,24 @@ class _Run:
             if custom:
                 custom.update(face=want, source="catalog")
                 return custom
+            faces = sorted(table.keys())
+            ranges = []
+            for it in items:
+                it_name = str(it.get("name") or "")
+                if re.search(r"(app ?store|itunes|apple)", fold(it_name)):
+                    m = RANGE_NAME_RE.search(it_name)
+                    if m:
+                        ranges.append(f"{m.group(1)}-{m.group(2)} TL")
+            summary_parts = []
+            if faces:
+                summary_parts.append("固定面额：" + "、".join(f"{f} TL" for f in faces))
+            if ranges:
+                summary_parts.append("自定义范围：" + "、".join(dict.fromkeys(ranges)))
+            avail = ("（" + "；".join(summary_parts) + "）") if summary_parts else ""
             if soldout:
                 raise FlowError("out_of_stock", f"页面里没有可以加入购物车的 {want} TL 商品（页面上有缺货的商品，"
-                                                f"可能就是它）。能买的商品：{names}")
-            raise FlowError("failed", f"页面里没有 {want} TL 的商品，也没有能填这个金额的自定义金额卡。页面上的商品：{names}")
+                                                f"可能就是它）{avail}。能买的商品：{names}")
+            raise FlowError("failed", f"页面里没有 {want} TL 的商品，也没有能填这个金额的自定义金额卡{avail}。页面上的商品：{names}")
         if len(items) == 1:
             only = items[0]
             match = re.match(r"\s*(\d{2,5})\s*(tl|try|₺)", fold(only.get("name")))
@@ -407,6 +426,9 @@ class _Run:
             self.note("购物车已有目标商品，直接核对面额、数量和金额")
             return cart
         if cart.items and not clear:
+            if len(cart.items) == 1 and existing and not item.get("custom"):
+                raise FlowError("failed", f"购物车里已有 {existing.name or existing.key}（当前数量 {existing.qty}，"
+                                          f"本次需要 {self.quantity}），请先手动清空或开启「下单前清空购物车」")
             raise FlowError("failed", "购物车里还有其他商品或数量不同，请先手动清空或开启「下单前清空购物车」")
         if clear and cart.items:
             before = cart.describe()
@@ -445,7 +467,8 @@ class _Run:
             # 购物车里又出现了别的商品（比如预热之后在网站上加的）：只删别的，留下要买的
             self.note("购物车里还有其他商品：" + "、".join(o.name or o.key for o in others) + "，移出")
             self.clear_cart_now(cart, keep=str(item["id"]))
-            cart = session.call(lambda api: api.cart())
+            cart = (session.api.last_cart if session.api and session.api.last_cart is not None
+                    else session.call(lambda api: api.cart()))
         line = cart.find(item["id"])
         if line and line.qty > 0 and line.qty != self.quantity and len(cart.items) == 1:
             self.check_cancelled()
@@ -480,6 +503,8 @@ class _Run:
             raise FlowError("out_of_stock", "购物车里有缺货商品（网站提示 Sepetinizde stoğu tükenmiş ürün bulunmaktadır）")
         if cart.needs_input:
             raise FlowError("failed", "购物车里的商品要求填写额外信息（Zorunlu alan），插件不支持这种商品")
+        if cart.currency and cart.currency not in ("TL", "TRY"):
+            raise FlowError("failed", f"购物车货币为 {cart.currency} 而非 TL，已停止")
         line = cart.find(item["id"])
         others = [other for other in cart.items if other.product_id != str(item["id"])]
         if others:
@@ -571,7 +596,8 @@ class _Run:
                     browser_needed = current.reveal_count > 0
                 else:
                     if baseline.reveal_count:
-                        self.note("列表中有无法区分的历史隐藏兑换码，请手动核对")
+                        self.note(f"已购商品列表里有 {baseline.reveal_count} 个未点击显示的历史隐藏兑换码，"
+                                  "无法区分新旧；请到 Oyunfor「已购商品」页把旧码点一次显示，之后新订单即可自动发码")
                         break
                     merge(page.codes)
                     browser_needed = page.reveal_count > 0
@@ -788,7 +814,9 @@ class _Run:
     def finish_after_topup(self, baseline: Optional[OrderPage]):
         """只轮询到账状态。转为余额下单后必须离开循环，即使响应丢失也不能再次提交。"""
         api = self.session.use_browser()
-        deadline = time.monotonic() + FINALIZE_WAIT
+        start = time.monotonic()
+        deadline = start + FINALIZE_WAIT
+        last_heartbeat = start
         interval = 1
         while True:
             self.check_cancelled()
@@ -809,12 +837,16 @@ class _Run:
                 if cart.mode == "order":
                     self.note("补差额已到账，核对购物车后用余额完成这笔订单")
                     return self.order_with_balance(cart, baseline)
-            left = deadline - time.monotonic()
+            now = time.monotonic()
+            left = deadline - now
             if left <= 0:
                 self.result.status = "unknown"
                 self.result.message = (f"付款成功，但 {FINALIZE_WAIT} 秒内没能确认 Oyunfor 订单。"
                                        "请核对余额和已购商品，不要重复付款")
                 return
+            if now - last_heartbeat >= 20:
+                last_heartbeat = now
+                self.note(f"已付款，等待 Oyunfor 确认到账或生成订单（已等待 {now - start:.0f}/{FINALIZE_WAIT} 秒）")
             self.wait(min(left, interval))
             interval = min(interval * 2, FINALIZE_INTERVAL)
 
@@ -935,7 +967,7 @@ class _Run:
                 session.browser(cookies)
             except Exception as err:  # noqa
                 # 不一定用得上浏览器（可能余额其实够）：真要用时会再启动一次
-                self.note(f"浏览器没启动成功（需要时再试）：{type(err).__name__}: {str(err)[:120]}")
+                self.note(f"浏览器没启动成功（需要时再试）：{type(err).__name__}: {redact_credentials(str(err))[:120]}")
             try:
                 return future.result()
             except ChallengeError as err:
@@ -951,9 +983,18 @@ class _Run:
 
     def cart_from_browser(self) -> Cart:
         """购物车页的接口内容里没认出下单按钮：用浏览器看一眼"""
+        was_in_browser = self.session.in_browser
         shop = self.session.browser()
         self.session.use_browser("接口内容里没认出购物车按钮，用浏览器查看")
-        shop.goto(self.session.overrides.get("cart_url") or OYUNFOR_CART_PATH, "购物车")
+        cart_path = self.session.overrides.get("cart_url") or OYUNFOR_CART_PATH
+        target_url = (cart_path if cart_path.startswith(("http://", "https://"))
+                      else urljoin(self.session.base_url + "/", cart_path.lstrip("/")))
+        target_path = urlparse(target_url).path.rstrip("/")
+        cur_url = getattr(shop.page, "url", "") or ""
+        already_on_cart = (not was_in_browser and shop.on_site(cur_url)
+                           and urlparse(cur_url).path.rstrip("/") == target_path)
+        if not already_on_cart:
+            shop.goto(cart_path, "购物车")
         mode = shop.cart_button_mode()
         if not mode:
             shop.snap("cart")

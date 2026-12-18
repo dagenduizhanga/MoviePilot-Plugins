@@ -21,6 +21,8 @@ import json
 import os
 import secrets
 import threading
+import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -39,8 +41,13 @@ SCRYPT_P = 1
 VERSION = 2
 FILE_MAGIC = b"OYV2"
 
-_KEY_CACHE: Dict[Tuple[str, bytes], bytes] = {}
+_KEY_CACHE_MAX = 64
+_KEY_CACHE: "OrderedDict[Tuple[str, bytes], bytes]" = OrderedDict()
 _KEY_LOCK = threading.Lock()
+_SUBKEY_CACHE_MAX = 256
+_SUBKEY_CACHE: "OrderedDict[Tuple[bytes, str], bytes]" = OrderedDict()
+_SUBKEY_LOCK = threading.Lock()
+_SALT_LOCK = threading.Lock()
 
 
 class VaultError(Exception):
@@ -71,6 +78,9 @@ class Vault:
         self.directory = Path(directory)
         self.aad = aad.encode("utf-8")
         self.env = os.environ if env is None else env
+        self._salt_lock = threading.Lock()
+        self._cached_salt: Optional[bytes] = None
+        self._salt_path: Optional[Path] = None
 
     # ------------------------------------------------------------ 状态
     def _passphrase(self) -> str:
@@ -100,16 +110,39 @@ class Vault:
     # ------------------------------------------------------------ 密钥
     def _salt(self) -> bytes:
         path = self.directory / SALT_FILE
-        if path.exists():
-            data = path.read_bytes()
-            if len(data) == 16:
-                return data
-        self.directory.mkdir(parents=True, exist_ok=True)
-        salt = secrets.token_bytes(16)
-        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(salt)
-        return salt
+        if self._cached_salt is not None and self._salt_path == path:
+            return self._cached_salt
+        with self._salt_lock, _SALT_LOCK:
+            if self._cached_salt is not None and self._salt_path == path:
+                return self._cached_salt
+            if path.exists():
+                data = path.read_bytes()
+                if len(data) == 16:
+                    self._cached_salt = data
+                    self._salt_path = path
+                    return data
+            self.directory.mkdir(parents=True, exist_ok=True)
+            salt = secrets.token_bytes(16)
+            tmp = path.with_name(f"{SALT_FILE}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(salt)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                try:
+                    os.link(str(tmp), str(path))
+                    published = salt
+                except FileExistsError:
+                    data = path.read_bytes()
+                    if len(data) != 16:
+                        raise VaultError("盐值文件损坏")
+                    published = data
+            finally:
+                tmp.unlink(missing_ok=True)
+            self._cached_salt = published
+            self._salt_path = path
+            return published
 
     def _master(self, salt: bytes) -> bytes:
         if not self.ready:
@@ -118,14 +151,33 @@ class Vault:
         cache_key = (hashlib.sha256(secret.encode("utf-8")).hexdigest(), salt)
         with _KEY_LOCK:
             key = _KEY_CACHE.get(cache_key)
-            if key is None:
-                key = Scrypt(salt=salt, length=32, n=SCRYPT_N, r=SCRYPT_R, p=SCRYPT_P).derive(secret.encode("utf-8"))
-                _KEY_CACHE[cache_key] = key
+            if key is not None:
+                _KEY_CACHE.move_to_end(cache_key)
+                return key
+        key = Scrypt(salt=salt, length=32, n=SCRYPT_N, r=SCRYPT_R, p=SCRYPT_P).derive(secret.encode("utf-8"))
+        with _KEY_LOCK:
+            _KEY_CACHE[cache_key] = key
+            _KEY_CACHE.move_to_end(cache_key)
+            while len(_KEY_CACHE) > _KEY_CACHE_MAX:
+                _KEY_CACHE.popitem(last=False)
         return key
 
     def _subkey(self, salt: bytes, purpose: str) -> bytes:
-        return HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
-                    info=f"oyunfor/{purpose}".encode("utf-8")).derive(self._master(salt))
+        master = self._master(salt)
+        cache_key = (master, purpose)
+        with _SUBKEY_LOCK:
+            subkey = _SUBKEY_CACHE.get(cache_key)
+            if subkey is not None:
+                _SUBKEY_CACHE.move_to_end(cache_key)
+                return subkey
+        subkey = HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
+                      info=f"oyunfor/{purpose}".encode("utf-8")).derive(master)
+        with _SUBKEY_LOCK:
+            _SUBKEY_CACHE[cache_key] = subkey
+            _SUBKEY_CACHE.move_to_end(cache_key)
+            while len(_SUBKEY_CACHE) > _SUBKEY_CACHE_MAX:
+                _SUBKEY_CACHE.popitem(last=False)
+        return subkey
 
     # ------------------------------------------------------------ 加解密（JSON）
     def encrypt(self, payload: Any, purpose: str = "data") -> Dict[str, str]:

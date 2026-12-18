@@ -28,6 +28,16 @@ BLOCKED_REQUEST_RE = re.compile(
 )
 
 
+_URL_CREDENTIALS_RE = re.compile(r"(://)[^/\s?#\"'<>@]+@")
+
+
+def redact_credentials(text: str) -> str:
+    """去掉 URL 或错误文本里的 ://user:pass@ 凭据，防止代理密码等写入日志或诊断文件"""
+    if not text:
+        return ""
+    return _URL_CREDENTIALS_RE.sub(r"\1***@", str(text))
+
+
 def should_block_request(url: str) -> bool:
     """判断这个请求是不是会卡死页面加载的无用第三方脚本 / 统计"""
     return bool(url and BLOCKED_REQUEST_RE.search(url))
@@ -105,13 +115,13 @@ def launch_browser(headless: bool = False, proxy: Optional[Dict[str, str]] = Non
                 except TypeError:
                     continue
                 except Exception as err:
-                    errors.append(f"CloakBrowser/{label}: {str(err)[:160]}")
+                    errors.append(f"CloakBrowser/{label}: {redact_credentials(str(err))[:160]}")
                     break
         # 2. Playwright
         try:
             from playwright.sync_api import sync_playwright
         except Exception as err:
-            errors.append(f"Playwright 不可用: {err}")
+            errors.append(f"Playwright 不可用: {redact_credentials(str(err))[:160]}")
             continue
         playwright = None
         try:
@@ -139,7 +149,7 @@ def launch_browser(headless: bool = False, proxy: Optional[Dict[str, str]] = Non
 
             return context, closer, f"Playwright-{browser_type}/{label}"
         except Exception as err:
-            errors.append(f"Playwright/{label}: {str(err)[:160]}")
+            errors.append(f"Playwright/{label}: {redact_credentials(str(err))[:160]}")
             if playwright:
                 try:
                     playwright.stop()
@@ -174,7 +184,7 @@ def add_cookies(context: Any, cookies: Dict[str, str], base_url: str, log: Calla
         context.add_cookies(items)
         added = len(items)
     except Exception as err:
-        log(f"批量写入 Cookie 失败，改为逐个写入 - {err}")
+        log(f"批量写入 Cookie 失败，改为逐个写入 - {redact_credentials(str(err))[:160]}")
         for item in items:
             try:
                 context.add_cookies([item])

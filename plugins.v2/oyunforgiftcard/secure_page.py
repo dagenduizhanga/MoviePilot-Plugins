@@ -4,10 +4,13 @@
 """
 import html
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
 from .shop import parse_cookie, parse_expiry
+
+MAX_PASSWORD_LEN = 256
+MAX_COOKIE_LEN = 16384
 
 # 字段：名称、说明、输入类型
 FIELDS = [
@@ -69,11 +72,20 @@ def validate(field: str, raw: str, now: Optional[datetime] = None) -> Tuple[Opti
             return None, "账号格式不对"
         return value, ""
     if field == "password":
-        return (raw or ""), "" if raw else "密码为空"
+        pw = raw or ""
+        if not pw:
+            return None, "密码为空"
+        if len(pw) > MAX_PASSWORD_LEN:
+            return None, f"密码过长（最多 {MAX_PASSWORD_LEN} 个字符）"
+        return pw, ""
     if field == "cookie":
-        if not parse_cookie(value):
+        if len(value) > MAX_COOKIE_LEN:
+            return None, f"Cookie 过长（最多 {MAX_COOKIE_LEN} 个字符）"
+        parsed = parse_cookie(value)
+        cleaned = {k: v for k, v in parsed.items() if k.lower() != "inbasket"}
+        if not cleaned:
             return None, "Cookie 格式不对（应为 name=value; name2=value2）"
-        return value, ""
+        return "; ".join(f"{k}={v}" for k, v in cleaned.items()), ""
     if field == "card_number":
         digits = re.sub(r"[\s-]", "", value)
         if not re.fullmatch(r"\d{12,19}", digits) or not luhn_ok(digits):
@@ -84,8 +96,13 @@ def validate(field: str, raw: str, now: Optional[datetime] = None) -> Tuple[Opti
         if not parsed:
             return None, "有效期格式应为 MM/YY"
         month, year = int(parsed[0]), int(parsed[1])
-        now = now or datetime.now()
-        if (year, month) < (now.year, now.month):
+        if now is None:
+            utc_now = datetime.now(timezone.utc)
+            sh_now = utc_now.astimezone(timezone(timedelta(hours=8)))
+            ref_ym = min((utc_now.year, utc_now.month), (sh_now.year, sh_now.month))
+        else:
+            ref_ym = (now.year, now.month)
+        if (year, month) < ref_ym:
             return None, "这张卡已经过期"
         return f"{parsed[0]}/{parsed[1][2:]}", ""
     if field == "card_cvv":
@@ -153,7 +170,7 @@ def render_form(token: str, saved: Dict[str, str], messages: List[Tuple[str, str
     body = f"""<h1>🔐 Oyunfor 安全录入</h1>
 <p class="sub">这里填写的内容直接用 AES-256-GCM 加密保存，不经过 MoviePilot 的设置数据库，也不会回显。
 留空的项保持不变。这个链接只能提交一次，10 分钟内有效。</p>{notes}
-<form method="post" action="secure" autocomplete="off">
+<form method="post" action="" autocomplete="off">
 <input type="hidden" name="t" value="{html.escape(token)}">
 <fieldset><legend>账号（Cookie 失效时才用账号密码登录）</legend>
 {field("cookie")}<small>浏览器登录 oyunfor.com → F12 → 网络 → 任意请求 → 请求头里的 Cookie 整段复制</small>
