@@ -27,7 +27,6 @@
 ```
 plugins.v3/<插件ID小写>/   插件源码（MoviePilot V3）
 package.v3.json           V3 插件市场索引
-icons/                    插件图标
 ```
 
 插件的测试和模拟数据在本地维护，安装和更新无需下载测试文件。
