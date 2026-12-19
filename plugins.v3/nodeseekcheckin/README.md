@@ -63,16 +63,9 @@ V3 安装时由 `package.v3.json` 选择 `plugins.v3/nodeseekcheckin/`。不要�
 | `无法启动浏览器` | MoviePilot 的浏览器环境有问题（非官方镜像常见）。可改用「仅直连」或 FlareSolverr |
 | 表单里提示 `curl_cffi 未安装` | 依赖没装上：在插件市场重装本插件，或在容器里执行 `pip install "curl_cffi>=0.16.0"` 后重启 |
 
-## 测试
+## 验证说明
 
-V3 兼容性静态/离线测试位于 `tests/v3/`，不需要启动 MoviePilot 容器；完整 V3 宿主差异仍需在与目标宿主版本匹配的 MoviePilot V3 虚拟环境中验证。
-
-```bash
-python -m pytest --confcutdir=tests/v3 tests/v3 -q
-python -m compileall -q plugins.v3/nodeseekcheckin
-```
-
-模拟的质询只能验证插件的流程与降级逻辑，不能代表真实 Cloudflare 的判定强度。
+离线模拟只能验证签到流程与降级逻辑，不能保证每次都能通过真实站点的 Cloudflare 质询。
 
 ## 免责声明
 

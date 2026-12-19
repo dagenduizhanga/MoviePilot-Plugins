@@ -1,3 +1,42 @@
-__pycache__/
-*.pyc
+# 仅在本地运行的测试与样本，不随插件发布
+test/
+tests/
+tests_offline/
+test_*.py
+*_test.py
+conftest.py
 .pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# 开发环境、缓存与构建产物
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.ruff_cache/
+.idea/
+.vscode/
+.DS_Store
+*.bak
+*.tmp
+
+# 本地配置、凭据、数据库和诊断文件
+.env
+.env.*
+*.env
+*.log
+*.sqlite*
+*.db
+*.db-*
+*.enc
+*.pem
+*.key
+storage_state.json
+cookies.txt
+cookies.json
+last_challenge.png
+runs/
+debug-*.zip
+oyunfor-*.zip

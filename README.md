@@ -22,16 +22,15 @@
 3. 如果之前装过已停更的 `NodeSeek论坛签到`（madrays/nodeseeksign），请先停用或卸载，避免重复签到。
 4. Oyunfor 请先设置 `OYUNFOR_SECRET`；插件默认开启演练模式，不会扣款。NodeSeek 和 Oyunfor 的依赖由各自目录的 `pyproject.toml` 声明。
 
-## 目录结构
+## 发布内容
 
 ```
 plugins.v3/<插件ID小写>/   插件源码（MoviePilot V3）
 package.v3.json           V3 插件市场索引
 icons/                    插件图标
-tests/                    宿主测试
-tests_offline/            不需要 MoviePilot 宿主的离线测试
-tests/v3/                 V3 兼容性静态/离线测试
 ```
+
+插件的测试和模拟数据在本地维护，安装和更新无需下载测试文件。
 
 V3 入口使用 `app.sdk.plugin._PluginBase`、`app.sdk.config.settings`、`app.sdk.events`、`app.sdk.logging` 和 `app.sdk.scheduler`。
 
