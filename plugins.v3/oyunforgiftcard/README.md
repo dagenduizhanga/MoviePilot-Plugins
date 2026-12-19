@@ -1,8 +1,8 @@
 # Oyunfor 礼品卡购买
 
-适用于 **MoviePilot V3**。V2 兼容实现仍保留在 [`plugins.v2/oyunforgiftcard`](../../plugins.v2/oyunforgiftcard/)。V3 入口继承 `app.sdk.plugin._PluginBase`，配置、插件数据、消息、事件与一次性调度使用 V3 稳定接口，不修改 V2 行为。
+适用于 **MoviePilot V3**。V3 入口继承 `app.sdk.plugin._PluginBase`，配置、插件数据、消息、事件与一次性调度使用 V3 稳定接口。
 
-V3 目前没有在 `app.sdk` 暴露插件输入交互管理器；本实现不依赖 V2 的 `app.helper.interaction`，验证码普通消息使用已注册的 `UserMessage` 事件兜底。若宿主未来提供稳定 SDK 入口，可再启用更精确的“接管下一条消息”体验。账号、密码、Cookie、卡信息、兑换码和 `OYUNFOR_SECRET` 不进入 manifest；敏感录入仍通过加密保险箱和一次性安全页面完成，日志只记录脱敏状态。
+V3 目前没有在 `app.sdk` 暴露插件输入交互管理器；本实现不依赖旧版内部交互模块，验证码普通消息使用已注册的 `UserMessage` 事件兜底。若宿主未来提供稳定 SDK 入口，可再启用更精确的“接管下一条消息”体验。账号、密码、Cookie、卡信息、兑换码和 `OYUNFOR_SECRET` 不进入 manifest；敏感录入仍通过加密保险箱和一次性安全页面完成，日志只记录脱敏状态。
 
 ## 升级到 2.2.0
 

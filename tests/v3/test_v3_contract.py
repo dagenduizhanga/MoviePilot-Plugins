@@ -97,12 +97,6 @@ def test_v3_secret_boundaries_and_safety_guards_remain():
     assert "remove_plugin_once_job" in oyunfor
 
 
-def test_v2_source_files_are_unchanged_by_v3_migration():
-    import subprocess
-
-    result = subprocess.run(
-        ["git", "diff", "--quiet", "--", "plugins.v2", "package.v2.json"],
-        cwd=ROOT,
-        check=False,
-    )
-    assert result.returncode == 0
+def test_v2_legacy_paths_are_removed():
+    assert not (ROOT / "plugins.v2").exists()
+    assert not (ROOT / "package.v2.json").exists()

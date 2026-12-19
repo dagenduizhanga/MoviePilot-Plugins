@@ -1,7 +1,6 @@
 # NodeSeek签到（过盾版）
 
-适用于 **MoviePilot V3**，V2 兼容实现仍保留在 [`plugins.v2/nodeseekcheckin`](../../plugins.v2/nodeseekcheckin/)。
-V3 入口继承 `app.sdk.plugin._PluginBase`，使用 `app.sdk.config`、`app.sdk.events`、`app.sdk.logging` 和宿主一次性调度器；不会修改 V2 实现。
+适用于 **MoviePilot V3**。V3 入口继承 `app.sdk.plugin._PluginBase`，使用 `app.sdk.config`、`app.sdk.events`、`app.sdk.logging` 和宿主一次性调度器。
 
 V3 安装时由 `package.v3.json` 选择 `plugins.v3/nodeseekcheckin/`。不要把 Cookie 写入 manifest；Cookie 只从插件配置/宿主数据接口读取，日志和通知不输出 Cookie。
 
