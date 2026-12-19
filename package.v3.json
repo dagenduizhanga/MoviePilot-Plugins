@@ -1,0 +1,28 @@
+{
+  "NodeSeekCheckin": {
+    "name": "NodeSeek签到（过盾版）",
+    "description": "NodeSeek 每日签到：直连失败时自动用内置浏览器通过 Cloudflare 质询后再签到，支持 FlareSolverr。",
+    "labels": "签到,NodeSeek,论坛",
+    "version": "1.0.0",
+    "icon": "nodeseekcheckin.png",
+    "author": "dagenduizhanga",
+    "level": 1,
+    "system_version": ">=3.0.0",
+    "history": {
+      "v1.0.0": "MoviePilot V3 入口：使用 app.sdk 稳定接口、宿主一次性调度器和 V3 插件数据生命周期；保留直连、浏览器过盾、FlareSolverr 降级与静默重试。"
+    }
+  },
+  "OyunforGiftCard": {
+    "name": "Oyunfor 礼品卡购买",
+    "description": "自动购买 Oyunfor 土耳其区 App Store 礼品卡。余额优先，支持银行卡和币安补差额。确认前只读预热，自动核对购物车并取码，支持查询进度。",
+    "labels": "Oyunfor,App Store,礼品卡,币安",
+    "version": "2.2.0",
+    "icon": "oyunforgiftcard.png",
+    "author": "dagenduizhanga",
+    "level": 1,
+    "system_version": ">=3.0.0",
+    "history": {
+      "v2.2.0": "MoviePilot V3 入口：使用 app.sdk 稳定接口、宿主一次性调度器和 V3 插件数据生命周期；保留默认演练模式、重复下单防护、余额优先与安全录入流程。"
+    }
+  }
+}
