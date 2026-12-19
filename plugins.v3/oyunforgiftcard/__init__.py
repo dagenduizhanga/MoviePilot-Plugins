@@ -28,20 +28,24 @@ from urllib.parse import urlparse
 
 import pytz
 from apscheduler.triggers.cron import CronTrigger
+from fastapi import Depends
+from starlette.exceptions import HTTPException
 from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 from app.sdk.config import settings
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 from app.sdk.scheduler import add_plugin_once_job, remove_plugin_once_job
+from app.sdk.security import verify_token
 from app.schemas.types import EventType, MessageType
 
 from .api import RANGE_NAME_RE, HttpTransport, clean_cookies, cookie_domain, cookie_domain_for, find_custom_item
 from .browser import add_cookies, launch_browser, playwright_proxy
 from .flow import Session, check_account, prepare, read_catalog, run_purchase
-from .secure_page import (FIELDS, SECURITY_HEADERS, mask_value, render_error, render_form, render_result,
-                          validate)
+from .secure_dialog import secure_onclick
+from .secure_page import FIELDS, SECURITY_HEADERS, mask_value, validate
 from .shop import (BASE_URL, CATEGORY_PATH, CardInfo, Interaction, OyunforShop, PurchaseRequest, PurchaseResult,
                    StepRecorder, load_overrides, mask_card_text, mask_code, parse_catalog, parse_cookie)
 from .vault import ENV_NAME, MIN_SECRET_LENGTH, Vault, VaultError, generate_secret
@@ -96,6 +100,7 @@ PAY_MODE_SHORT = {"balance": "余额", "card": "银行卡", "binance": "币安"}
 SECRET_FIELDS = tuple(key for key, _, _ in FIELDS)
 SESSION_FILE = "session.enc"
 SECURE_TOKEN_TTL = 600
+SECURE_TICKET_ERROR = "票据已失效或不正确（10 分钟内有效，只能提交一次），请重新打开安全录入"
 
 
 class _Job:
@@ -209,7 +214,7 @@ class OyunforGiftCard(_PluginBase):
     # 插件图标
     plugin_icon = "oyunforgiftcard.png"
     # 插件版本
-    plugin_version = "2.2.0"
+    plugin_version = "2.2.1"
     # 插件作者
     plugin_author = "dagenduizhanga"
     # 作者主页
@@ -260,7 +265,7 @@ class OyunforGiftCard(_PluginBase):
     _lock: Optional[threading.Lock] = None
     _job: Optional[_Job] = None
     _vault: Optional[Vault] = None
-    _secure_tokens: Optional[Dict[str, float]] = None
+    _secure_tokens: Optional[Dict[str, Tuple[int, float]]] = None
     _token_lock: Optional[threading.Lock] = None
     _rate_hits: Optional[Dict[str, List[float]]] = None
     _overrides: Optional[Dict[str, Any]] = None
@@ -548,31 +553,31 @@ class OyunforGiftCard(_PluginBase):
                 self._rate_hits = {k: v for k, v in self._rate_hits.items() if v and v[-1] > cutoff}
             return True
 
-    def _issue_secure_token(self) -> str:
-        now = time.time()
+    def _issue_secure_token(self, subject: int) -> str:
         with self._get_token_lock():
-            tokens = {k: v for k, v in (self._secure_tokens or {}).items() if v > now}
+            now = time.monotonic()
+            tokens = {k: v for k, v in (self._secure_tokens or {}).items() if v[1] > now}
             token = secrets.token_urlsafe(32)
-            tokens[token] = now + SECURE_TOKEN_TTL
-            # 最多保留 15 个有效链接
-            self._secure_tokens = dict(sorted(tokens.items(), key=lambda item: item[1])[-15:])
+            tokens[token] = (subject, now + SECURE_TOKEN_TTL)
+            # 按签发顺序保留最近 15 张有效票据
+            self._secure_tokens = dict(list(tokens.items())[-15:])
         return token
 
-    def _check_secure_token(self, token: str, consume: bool) -> bool:
-        now = time.time()
+    def _check_secure_token(self, token: Any, subject: int, *, consume: bool) -> bool:
+        # 32 字节随机数的 URL-safe Base64（无填充）；compare_digest 不接受非 ASCII 字符串。
+        if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+            return False
         with self._get_token_lock():
-            tokens = self._secure_tokens
-            if tokens is None:
-                tokens = {}
-                self._secure_tokens = tokens
-            for known, expires in list(tokens.items()):
+            now = time.monotonic()
+            tokens = self._secure_tokens or {}
+            for known, (owner, expires) in list(tokens.items()):
                 if expires <= now:
                     tokens.pop(known, None)
                     continue
-                if token and secrets.compare_digest(token, known):
+                if subject == owner and secrets.compare_digest(token, known):
                     if consume:
-                        # dict.pop 是原子的：两个请求同时作废同一个令牌，只有一个拿得到
-                        return tokens.pop(known, None) is not None
+                        # 验证归属及作废在同一把锁下，只允许一次提交。
+                        del tokens[known]
                     return True
             return False
 
@@ -1809,9 +1814,10 @@ class OyunforGiftCard(_PluginBase):
 
     def get_api(self) -> List[Dict[str, Any]]:
         return [
-            {"path": "/secure", "endpoint": self.api_secure_form, "methods": ["GET"], "allow_anonymous": False,
-             "summary": "安全录入页（一次性链接，从插件设置页打开）"},
-            {"path": "/secure", "endpoint": self.api_secure_submit, "methods": ["POST"], "allow_anonymous": False,
+            {"path": "/secure", "endpoint": self.api_secure_form, "methods": ["GET"], "auth": "bear",
+             "allow_anonymous": False, "summary": "准备安全录入（管理员一次性票据）"},
+            {"path": "/secure", "endpoint": self.api_secure_submit, "methods": ["POST"], "auth": "bear",
+             "allow_anonymous": False,
              "summary": "提交安全录入（一次性令牌）"},
             {"path": "/code", "endpoint": self.api_code, "methods": ["GET"], "summary": "提交验证码",
              "description": "参数 code=验证码；code=ok 表示已在 App 中确认"},
@@ -1822,69 +1828,100 @@ class OyunforGiftCard(_PluginBase):
              "summary": "下载最近一次运行的截图与页面（zip，解密后打包）", "description": "参数 run=运行编号，留空为最近一次"},
         ]
 
-    def _html(self, content: str, status: int = 200):
-        from starlette.responses import HTMLResponse
+    @staticmethod
+    def _secure_error(message: str, status: int) -> JSONResponse:
+        return JSONResponse({"message": message}, status_code=status, headers=SECURITY_HEADERS)
 
-        return HTMLResponse(content, status_code=status, headers=SECURITY_HEADERS)
+    @staticmethod
+    def _secure_admin_sub(request: Request, identity: Any) -> Optional[int]:
+        # verify_token 也接受宿主的固定 API 凭据；这里仅允许网页登录 Bearer。
+        scheme, _, credential = request.headers.get("authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or not credential.strip():
+            return None
+        subject = getattr(identity, "sub", None)
+        if getattr(identity, "super_user", None) is not True or type(subject) is not int or subject <= 0:
+            return None
+        if any(getattr(identity, claim, None) is not None for claim in (
+            "agent_authorization_id", "agent_channel", "agent_channel_user",
+            "agent_operation", "agent_method", "agent_path",
+        )):
+            return None
+        return subject
 
     def _saved_hints(self) -> Dict[str, str]:
         return {key: value.get("hint", "") for key, value in self._secret_meta().items()}
 
-    def api_secure_form(self, request: Request, t: str = ""):
+    def api_secure_form(self, request: Request, identity: Any = Depends(verify_token)) -> JSONResponse:
+        subject = self._secure_admin_sub(request, identity)
+        if subject is None:
+            return self._secure_error("安全录入仅限网页登录的管理员", 403)
         allowed, encrypted = self._secure_transport(request)
         if not allowed:
-            return self._html(render_error("安全录入页必须通过 HTTPS 访问；公网 HTTP 已拒绝"), 403)
+            return self._secure_error("安全录入页必须通过 HTTPS 访问；公网 HTTP 已拒绝", 403)
+        if not encrypted:
+            return self._secure_error("安全录入页必须通过 HTTPS 访问", 403)
         if not self._allow_secure_request(request):
-            return self._html(render_error("请求过于频繁，请稍后再试"), 429)
+            return self._secure_error("请求过于频繁，请稍后再试", 429)
         if not self._vault or not self._vault.ready:
-            return self._html(render_error(self._vault.status_text() if self._vault else "插件未初始化"), 403)
-        if not self._check_secure_token(t, consume=False):
-            return self._html(render_error("链接已失效或不正确（10 分钟内有效，只能提交一次）"), 403)
-        return self._html(render_form(t, self._saved_hints(), [], not encrypted))
-
-    async def api_secure_submit(self, request: Request):
-        allowed, encrypted = self._secure_transport(request, submission=True)
-        if not allowed:
-            message = ("禁止在 HTTP 上提交账号、Cookie 或银行卡等敏感信息，请改用 HTTPS"
-                       if not encrypted else "安全录入页访问被拒绝")
-            return self._html(render_error(message), 403)
-        if not self._allow_secure_request(request):
-            return self._html(render_error("请求过于频繁，请稍后再试"), 429)
-        form = await request.form()
-        token = str(form.get("t") or "")
-        if not self._vault or not self._vault.ready:
-            return self._html(render_error(self._vault.status_text() if self._vault else "插件未初始化"), 403)
-        if not self._check_secure_token(token, consume=False):
-            return self._html(render_error("链接已失效或不正确（10 分钟内有效，只能提交一次）"), 403)
-        updates: Dict[str, Optional[str]] = {}
-        errors: List[Tuple[str, str]] = []
-        for key, label, _ in FIELDS:
-            if form.get(f"clear_{key}"):
-                updates[key] = None
-                continue
-            raw = form.get(key)
-            if raw is None or str(raw).strip() == "":
-                continue
-            value, error = validate(key, str(raw))
-            if error:
-                errors.append(("err", f"{label}：{error}"))
-            else:
-                updates[key] = value
-        if errors:
-            # 有错误：什么都不保存，令牌保留，让用户改了再提交
-            return self._html(render_form(token, self._saved_hints(), errors, not encrypted), 400)
-        # 令牌在保存前作废（同一个链接同时提交两次时只有一次能成功）
-        if not self._check_secure_token(token, consume=True):
-            return self._html(render_error("链接已失效或不正确（10 分钟内有效，只能提交一次）"), 403)
-        if not updates:
-            return self._html(render_result(self._saved_hints(), [("warn", "没有填写任何内容，保持不变")]))
+            return self._secure_error("加密保险箱未就绪，请检查插件设置", 403)
         try:
-            hints = self.store_secrets(updates)
-        except VaultError as err:
-            return self._html(render_error(str(err)), 500)
-        changed = "、".join(dict((k, label) for k, label, _ in FIELDS)[key] for key in updates)
-        logger.info(f"Oyunfor：安全录入已更新 {len(updates)} 项（内容不记录）")
-        return self._html(render_result(hints, [("ok", f"已加密保存：{changed}")]))
+            saved = self._saved_hints()
+            ticket = self._issue_secure_token(subject)
+            return JSONResponse({"ticket": ticket, "saved": saved}, headers=SECURITY_HEADERS)
+        except Exception:
+            return self._secure_error("无法打开安全录入，请稍后重试", 500)
+
+    async def api_secure_submit(self, request: Request, identity: Any = Depends(verify_token)) -> JSONResponse:
+        subject = self._secure_admin_sub(request, identity)
+        if subject is None:
+            return self._secure_error("安全录入仅限网页登录的管理员", 403)
+        allowed, encrypted = self._secure_transport(request, submission=True)
+        if not allowed or not encrypted:
+            return self._secure_error("禁止在 HTTP 上提交账号、Cookie 或银行卡等敏感信息，请改用 HTTPS", 403)
+        if not self._allow_secure_request(request):
+            return self._secure_error("请求过于频繁，请稍后再试", 429)
+        if not self._vault or not self._vault.ready:
+            return self._secure_error("加密保险箱未就绪，请检查插件设置", 403)
+        try:
+            try:
+                form = await request.form()
+            except (HTTPException, ValueError):
+                return self._secure_error("表单格式不正确，请重新填写", 400)
+            # 仅接受文本字段，关闭恶意 multipart 请求可能携带的上传文件。
+            await form.close()
+            token = form.get("t")
+            if not self._check_secure_token(token, subject, consume=False):
+                return self._secure_error(SECURE_TICKET_ERROR, 403)
+            updates: Dict[str, Optional[str]] = {}
+            errors: List[str] = []
+            for key, label, _ in FIELDS:
+                raw = form.get(key, "")
+                clear = form.get(f"clear_{key}", "")
+                if not isinstance(raw, str) or not isinstance(clear, str):
+                    errors.append(f"{label}：只接受文本")
+                elif clear:
+                    updates[key] = None
+                elif raw.strip():
+                    value, error = validate(key, raw)
+                    if error:
+                        errors.append(f"{label}：{error}")
+                    else:
+                        updates[key] = value
+            if errors:
+                # 校验失败不保存、不消耗票据，允许修改后重试。
+                return self._secure_error("；".join(errors), 400)
+            if not self._check_secure_token(token, subject, consume=True):
+                return self._secure_error(SECURE_TICKET_ERROR, 403)
+            if not updates:
+                message = "没有填写任何内容，保持不变"
+            else:
+                self.store_secrets(updates)
+                changed = "、".join(label for key, label, _ in FIELDS if key in updates)
+                message = f"已加密保存：{changed}"
+                logger.info(f"Oyunfor：安全录入已更新 {len(updates)} 项（内容不记录）")
+            return JSONResponse({"ok": True, "message": message}, headers=SECURITY_HEADERS)
+        except Exception:
+            return self._secure_error("无法保存安全录入，请重新打开后重试", 500)
 
     def api_code(self, code: str = "") -> dict:
         ok, message = self.submit_code(code)
@@ -2128,8 +2165,6 @@ class OyunforGiftCard(_PluginBase):
             return [{"component": "VRow", "content": [{"component": "VCol", "props": {"cols": 12}, "content": [
                 {"component": "VAlert", "props": {"type": "error", "variant": "tonal", "title": "还不能保存账号信息",
                                                   "text": text, "style": "white-space: pre-line"}}]}]}]
-        token = self._issue_secure_token()
-        url = f"/api/v1/plugin/{self.__class__.__name__}/secure?t={token}"
         blob = self.get_data("vault")
         vault_mismatch = False
         if blob:
@@ -2155,7 +2190,8 @@ class OyunforGiftCard(_PluginBase):
             {"component": "VCol", "props": {"cols": 12, "md": 8}, "content": [
                 {"component": "VAlert", "props": alert}]},
             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
-                {"component": "VBtn", "props": {"href": url, "target": "_blank", "color": "primary", "block": True,
+                {"component": "VBtn", "props": {"type": "button", "onClick": secure_onclick(self.__class__.__name__),
+                                                "color": "primary", "block": True,
                                                 "variant": "tonal", "prepend-icon": "mdi-lock"},
                  "text": "安全录入账号 / Cookie / 银行卡"}]},
         ]}]
