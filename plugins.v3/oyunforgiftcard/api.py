@@ -701,14 +701,9 @@ class HttpTransport:
                 self.session.cookies.set(name, value)
 
     def request(self, method: str, path: str, data: Optional[Dict[str, Any]] = None) -> Reply:
-        try:
-            return self._request(method, path, data)
-        except TransportError:
-            # 读页面碰到连接被重置之类的网络抖动：再试一次（只重试 GET，提交类请求不能重发）
-            if method != "GET":
-                raise
-            time.sleep(0.5)
-            return self._request(method, path, data)
+        # 重试统一由 OyunforApi._send() 管理，避免直连层和接口层叠加重试预算。
+        # 提交类请求不能重发；读请求的等待也必须经过统一的可取消/可缩放逻辑。
+        return self._request(method, path, data)
 
     def _request(self, method: str, path: str, data: Optional[Dict[str, Any]] = None) -> Reply:
         url = path if path.startswith("http") else urljoin(self.base_url + "/", path.lstrip("/"))
@@ -882,8 +877,10 @@ class PageTransport:
 
 # ---------------------------------------------------------------- 接口
 class OyunforApi:
-    # 打开页面时网站返回 5xx（Cloudflare 520 等）：等这么久再试（秒）
+    # 打开页面时网站返回 5xx（Cloudflare 520 等，源服务器出错）：等这么久再试（秒）
     RETRY_WAITS = (1, 3, 6)
+    # 读请求断线时短暂重试；直连和浏览器共用同一预算，提交请求仍然绝不重放。
+    READ_RETRY_WAITS = (0.5, 1.5, 3.0)
 
     def __init__(self, transport: Any, log: Callable[[str], None] = print, overrides: Optional[Dict[str, Any]] = None,
                  retry_scale: float = 1.0):
@@ -926,7 +923,15 @@ class OyunforApi:
                          if key != FRESH_READ_PARAM]
                 query.append((FRESH_READ_PARAM, uuid4().hex))
                 request_path = parts._replace(query=urlencode(query), fragment="").geturl()
-            reply = self.transport.request(method, request_path, data)
+            try:
+                reply = self.transport.request(method, request_path, data)
+            except TransportError:
+                if method != "GET" or attempt >= len(waits):
+                    raise
+                wait = self.READ_RETRY_WAITS[min(attempt, len(self.READ_RETRY_WAITS) - 1)]
+                self.log(f"读取 {target.path} 时连接中断，{wait:g} 秒后重试")
+                self.sleep(wait * min(1.0, max(self.retry_scale, 0.02)))
+                continue
             final = urlparse(reply.url)
             if (final.scheme, final.netloc) != (origin.scheme, origin.netloc):
                 raise SiteError("Oyunfor 页面跳转到了站外，已停止")
