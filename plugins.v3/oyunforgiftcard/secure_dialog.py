@@ -67,7 +67,7 @@ _BODY = r"""  event?.preventDefault?.();
   const scrub = () => {
     ticket = '';
     for (const {control, clear} of controls) {
-      control.value = '';
+      if (control) control.value = '';
       if (clear) clear.checked = false;
     }
     controls.length = 0;
@@ -114,7 +114,7 @@ _BODY = r"""  event?.preventDefault?.();
   const saved = reply.saved;
   reply = null;
   status.textContent = '';
-  const notes = make('p', '内容加密保存，不会回显或触发购买。留空不变，勾选删除优先于新输入。票据可保存一次，10 分钟内有效。');
+  const notes = make('p', '只需录入登录信息。留空不变，勾选删除优先。票据可保存一次，10 分钟内有效。付款及 3DS 请在官网完成。');
   const form = make('form');
   form.method = 'dialog';
   form.autocomplete = 'off';
@@ -123,6 +123,18 @@ _BODY = r"""  event?.preventDefault?.();
   const group = make('fieldset');
   style(group, {display: 'grid', gap: '0.75rem', minInlineSize: '0', border: '0', padding: '0'});
   for (const [key, label, kind] of fields) {
+    // 旧版卡信息保留在保险箱中，只允许用户主动删除，不再接受录入。
+    if (key.startsWith('card_')) {
+      if (saved[key]) {
+        const removal = make('label');
+        const clear = make('input');
+        clear.type = 'checkbox';
+        removal.append(clear, make('span', ' 删除旧版保存的' + label));
+        group.append(removal);
+        controls.push({key, control: null, clear});
+      }
+      continue;
+    }
     const row = make('div');
     const caption = make('label', label);
     style(caption, {display: 'block'});
@@ -132,7 +144,6 @@ _BODY = r"""  event?.preventDefault?.();
     control.autocomplete = 'off';
     control.autocapitalize = 'off';
     control.spellcheck = false;
-    if (key === 'card_number' || key === 'card_cvv') control.inputMode = 'numeric';
     style(control, {
       display: 'block', boxSizing: 'border-box', width: '100%', padding: '0.5rem',
       fontSize: 'max(1rem, 16px)', border: '1px solid GrayText', borderRadius: '6px'
@@ -176,7 +187,7 @@ _BODY = r"""  event?.preventDefault?.();
       data.append('t', ticket);
       for (const {key, control, clear} of controls) {
         if (clear?.checked) data.append('clear_' + key, '1');
-        else if (control.value.trim()) data.append(key, control.value);
+        else if (control?.value.trim()) data.append(key, control.value);
       }
       const result = await api.post(path, data, requestOptions);
       if (!dialog.open) return;
@@ -185,7 +196,7 @@ _BODY = r"""  event?.preventDefault?.();
       if (!dialog.open) return;
       const code = statusCode(error);
       if (code === 400) {
-        status.textContent = '录入格式有误，请检查所填字段后重试（Cookie 使用 name=value；有效期使用 MM/YY）。';
+        status.textContent = '录入格式有误，请检查登录信息后重试（Cookie 使用 name=value）。';
         submit.disabled = group.disabled = false;
         return;
       }

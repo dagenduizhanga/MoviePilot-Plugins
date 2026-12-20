@@ -1,8 +1,8 @@
 """
 Oyunfor 浏览器操作（Playwright 同步接口）
 
-购物车、下单这些都改成直接调用网站接口了（见 api.py / flow.py），浏览器只用来：
-过 Cloudflare 质询、账号密码登录、补差额付款页 → PayTR 银行卡 / 币安付款、点「显示」查看兑换码。
+购物车核对和加购通过网站接口完成（见 api.py / flow.py）。
+购买流程使用浏览器登录和核对购物车，结算和付款由用户在网站完成。
 页面元素采用「多候选文本/属性启发式」定位，允许用户在插件设置里用 JSON 覆盖选择器。
 
 本模块不依赖 MoviePilot，便于单独测试。
@@ -516,29 +516,119 @@ JS_BINANCE_STATE = "([ignoreIds]) => {" + _JS_FOLD + r"""
 }
 """
 
-def parse_catalog(items: Iterable[Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
-    """
-    从分类页读到的商品信息里挑出固定面额的 App Store 卡：{面额: {"id", "type", "price", "title"}}。
-    「100 - 2000 TL」这种自定义金额的、需要填选项的、不是 App Store 的都不要。
-    """
-    table: Dict[int, Dict[str, Any]] = {}
+# 用户提供的查询线索。100 TL 的编号和类型来自加购请求，其余来自商品页按钮，尚未验证加购。
+# 每次以实时商品页为准，线索里没有售价。
+RECORDED_PRODUCT_IDS = {
+    100: "10159", 250: "10160", 500: "10433", 1000: "10366",
+    1250: "11728", 1500: "11729", 1750: "11811", 2000: "11812",
+}
+
+
+def recorded_item(amount: int) -> Optional[Dict[str, Any]]:
+    product_id = RECORDED_PRODUCT_IDS.get(amount)
+    if product_id:
+        return {"id": product_id, "type": "1", "title": f"{amount} TL App Store Card"}
+    return None
+
+
+_APPLE_CARD_LABEL = (
+    r"(?:apple (?:gift card|hediye karti)|"
+    r"(?:(?:apple )?app ?store(?:\s*(?:&|ve|and|/)\s*itunes)?|itunes) (?:gift card|card|hediye karti))"
+)
+_FACE_NUMBER = r"(?:[1-9][0-9]{0,5}|[1-9][0-9]{0,2}(?:[., ][0-9]{3}){1,2})"
+_LIRA = r"(?:tl|try|₺)"
+_FACE = rf"(?P<amount>{_FACE_NUMBER}(?:[.,]0{{1,2}})?)\s*{_LIRA}"
+_FACE_FIRST = re.compile(rf"{_FACE} {_APPLE_CARD_LABEL}")
+_LABEL_FIRST = re.compile(rf"{_APPLE_CARD_LABEL} {_FACE}")
+_CARD_RANGE = re.compile(
+    rf"(?P<low>{_FACE_NUMBER})\s*(?:-|–|—|~|ile)\s*(?P<high>{_FACE_NUMBER})\s*{_LIRA} {_APPLE_CARD_LABEL}"
+)
+_PRICE_NUMBER = (
+    r"(?:[0-9]{1,9}(?:[.,][0-9]{1,2})?|"
+    r"[0-9]{1,3}(?:\.[0-9]{3}){1,2}(?:,[0-9]{1,2})?|"
+    r"[0-9]{1,3}(?:,[0-9]{3}){1,2}(?:\.[0-9]{1,2})?|"
+    r"[0-9]{1,3}(?: [0-9]{3}){1,2}(?:[.,][0-9]{1,2})?)"
+)
+_TL_PRICE = re.compile(rf"(?:(?P<leading>{_PRICE_NUMBER})\s*{_LIRA}|{_LIRA}\s*(?P<trailing>{_PRICE_NUMBER}))")
+_PRODUCT_ID = re.compile(r"[1-9][0-9]{0,19}")
+
+
+def lira_price(text: str, *, require_currency: bool = False) -> Optional[float]:
+    """解析单个 TL 金额。拒绝其他币种、混合数字和多余文字。"""
+    value = fold(text)
+    match = _TL_PRICE.fullmatch(value)
+    if match:
+        value = match.group("leading") or match.group("trailing")
+    elif require_currency or not re.fullmatch(_PRICE_NUMBER, value):
+        return None
+    return parse_number(value)
+
+
+def apple_card_face(title: str) -> Optional[int]:
+    """固定面额须来自明确的 Apple 礼品卡商品名称。"""
+    name = fold(title)
+    match = _FACE_FIRST.fullmatch(name) or _LABEL_FIRST.fullmatch(name)
+    if match:
+        value = parse_number(match.group("amount"))
+        if value is not None and value.is_integer() and 0 < value <= 999999:
+            return int(value)
+    return None
+
+
+def apple_card_range(title: str) -> Optional[Tuple[int, int]]:
+    match = _CARD_RANGE.fullmatch(fold(title))
+    if match:
+        low, high = (parse_number(match.group(key)) for key in ("low", "high"))
+        if low is not None and high is not None and 0 < low < high <= 999999:
+            return int(low), int(high)
+    return None
+
+
+def catalog_groups(items: Iterable[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    """按编号保留有差异的按钮；同一商品的桌面和手机按钮内容一致时合并。"""
+    groups: Dict[str, List[Dict[str, Any]]] = {}
     for item in items or []:
+        product_id = str(item.get("id") or "").strip()
+        if not _PRODUCT_ID.fullmatch(product_id):
+            continue
         name = str(item.get("name") or item.get("title") or "").strip()
-        low = fold(name)
-        if not re.search(r"(app ?store|itunes|apple)", low):
+        price = str(item.get("price") or "").strip()
+        currency = fold(str(item.get("currency") or ""))
+        normalized = {"id": product_id, "type": str(item.get("type") or "").strip(), "title": name,
+                      "price": lira_price(price), "options": str(item.get("options") or "").strip(),
+                      "available": item.get("available", True)}
+        if currency and currency not in ("tl", "try", "₺"):
+            normalized["price"] = None
+        rows = groups.setdefault(product_id, [])
+        if normalized not in rows:
+            rows.append(normalized)
+    return groups
+
+
+def valid_catalog_item(item: Dict[str, Any]) -> bool:
+    return (item["type"] == "1" and item["available"] is True and item["price"] is not None
+            and item["price"] > 0 and item["options"] in ("", "[]"))
+
+
+def fixed_candidates(items: Iterable[Dict[str, Any]]) -> Dict[int, List[Dict[str, Any]]]:
+    """从活跃的加购按钮识别固定面额，保留同面额的不同编号。"""
+    table: Dict[int, List[Dict[str, Any]]] = {}
+    conflicting_faces = set()
+    for rows in catalog_groups(items).values():
+        if len(rows) != 1:
+            conflicting_faces.update(apple_card_face(row["title"]) for row in rows)
             continue
-        if re.search(r"\d\s*-\s*\d", low):
-            continue
-        if str(item.get("options") or "[]").strip() not in ("", "[]"):
-            continue
-        match = re.match(r"^\s*(\d{2,5})\s*(tl|try|₺)\b", low)
-        if not match or not str(item.get("id") or "").strip():
-            continue
-        face = int(match.group(1))
-        price = parse_number(str(item.get("price") or ""))
-        table[face] = {"id": str(item["id"]).strip(), "type": str(item.get("type") or "1").strip() or "1",
-                       "price": price, "title": name}
-    return table
+        item = rows[0]
+        face = apple_card_face(item["title"])
+        if face and valid_catalog_item(item):
+            candidate = {key: item[key] for key in ("id", "type", "price", "title")}
+            table.setdefault(face, []).append(candidate)
+    return {face: candidates for face, candidates in table.items() if face not in conflicting_faces}
+
+
+def parse_catalog(items: Iterable[Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
+    """只返回可唯一识别的固定面额，用于展示和更新已验证的商品记录。"""
+    return {face: rows[0] for face, rows in fixed_candidates(items).items() if len(rows) == 1}
 
 
 # 失败时报告「插件在页面上看到了什么」，方便对照真实页面调整
@@ -643,7 +733,7 @@ class PurchaseRequest:
     amount: Optional[int] = None
     product_url: str = ""
     quantity: int = 1
-    pay_mode: str = "balance"  # balance / card
+    pay_mode: str = "manual"
     dry_run: bool = True
     max_total: float = 0.0
     card: CardInfo = field(default_factory=CardInfo)
@@ -651,7 +741,7 @@ class PurchaseRequest:
     known_codes: Sequence[str] = ()
     pay_timeout: int = 900
     pick_amount: Optional[int] = None
-    # 保存好的商品编号（直接加入购物车，不打开商品列表页）：{"id", "type", "price", "title"}
+    # 保存的商品编号，用于核对实时商品页上的编号、类型和名称。
     quick_item: Optional[Dict[str, Any]] = None
 
 
@@ -668,11 +758,13 @@ class PurchaseResult:
     paid: bool = False
     verification: str = ""
     steps: List[str] = field(default_factory=list)
-    # 实际付款方式（余额够付时即使设置的是银行卡 / 币安，也直接用余额下单）
+    # 购物车准备完成后标记为 manual，不表示已经付款。
     paid_by: str = ""
-    # 余额不够时用银行卡 / 币安补的差额（TL）
+    # 兼容历史记录，新流程不发起补款。
     charge: Optional[float] = None
     elapsed: float = 0.0
+    checkout_url: str = ""
+    due: Optional[float] = None
 
 
 class FlowError(Exception):
