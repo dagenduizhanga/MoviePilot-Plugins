@@ -1,6 +1,6 @@
 """Oyunfor 土耳其区 App Store 礼品卡。
 
-确认后按面额复核实时商品、准备购物车，核对成功后交给本人在官网结算。
+选面额时可提前核对实时商品，确认后检查购物车并准备手动结算。
 插件只处理 Oyunfor 登录验证，不提交订单、付款或银行验证。
 """
 import base64
@@ -36,7 +36,7 @@ from app.schemas.types import EventType, MessageType
 
 from .api import HttpTransport, clean_cookies, cookie_domain, cookie_domain_for, find_custom_item
 from .browser import add_cookies, launch_browser, playwright_proxy
-from .flow import Session, check_account, prepare, read_catalog, run_purchase
+from .flow import PRODUCT_CHECK_TTL, Session, check_account, prepare, read_catalog, run_purchase
 from .secure_dialog import secure_onclick
 from .secure_page import FIELDS, SECURITY_HEADERS, mask_value, validate
 from .shop import (BASE_URL, CATEGORY_PATH, OYUNFOR_CART_PATH, RECORDED_PRODUCT_IDS, Interaction, OyunforShop,
@@ -55,8 +55,9 @@ MENU_AMOUNTS = tuple(sorted(RECORDED_PRODUCT_IDS))
 BUY_BUTTON_TTL = 600
 # 快速下单：点了面额后提前准备好的浏览器最多等多久（秒），等不到「购买」就关掉
 WARM_TTL = 180
-# 每天几点刷新一次各面额的商品编号（顺便刷新登录状态 / Cloudflare 验证）；设置了「检查 Cookie」时改在检查时一起刷新
-CATALOG_REFRESH_HOUR, CATALOG_REFRESH_MINUTE = 4, 10
+# 按 MoviePilot 时区独立刷新商品编号，不依赖 Cookie 检查周期。
+CATALOG_REFRESH_HOUR, CATALOG_REFRESH_MINUTE = 5, 0
+CATALOG_RETRY_JOB = "oyunfor_catalog_retry"
 # 定时检查 Cookie（保活）：默认 cron（每天 09:00）；碰上正在买东西时隔多久再试；没能确认（网站打不开等）时隔多久再试；
 # 每次最多试几次
 DEFAULT_KEEPALIVE_CRON = "0 9 * * *"
@@ -118,17 +119,18 @@ class _Job:
 
 class _WarmSession:
     """
-    快速下单的预热：用户点了面额后，只读检查登录和余额，必要时启动浏览器。
-    浏览器只能在启动它的线程里用，所以这个线程自己等「购买」请求，等到了就在这里接着买，等不到就关掉。
+    在一个线程里按序预热和加购。改选时只保留最新选择，浏览器和 Cookie 不跨线程共享。
     """
 
-    def __init__(self, job: "_Job"):
+    def __init__(self, job: "_Job", preview: Optional[PurchaseRequest] = None, token: str = ""):
         self.job = job
-        self.inbox: "queue.Queue[PurchaseRequest]" = queue.Queue()
+        self.preview = preview
+        self.token = token
+        self.request: Optional[PurchaseRequest] = None
         self.lock = threading.Lock()
         self.state = "starting"   # starting / used / closed
         self.fallback_claimed = False
-        self.cancel = threading.Event()
+        self.changed = threading.Event()
         self.done = threading.Event()
 
     def close(self) -> bool:
@@ -137,7 +139,7 @@ class _WarmSession:
             if self.state != "starting":
                 return False
             self.state = "closed"
-            self.cancel.set()
+            self.changed.set()
             return True
 
 
@@ -185,7 +187,7 @@ class OyunforGiftCard(_PluginBase):
     # 插件图标
     plugin_icon = "oyunforgiftcard.png"
     # 插件版本
-    plugin_version = "2.3.0"
+    plugin_version = "2.3.1"
     # 插件作者
     plugin_author = "dagenduizhanga"
     # 作者主页
@@ -835,7 +837,8 @@ class OyunforGiftCard(_PluginBase):
             return False
 
     def start_purchase(self, amount: Optional[int] = None, product_url: str = "", quantity: int = 0,
-                       reply: Optional[dict] = None, trigger: str = "手动", force_dry: bool = False) -> Tuple[bool, str]:
+                       reply: Optional[dict] = None, trigger: str = "手动", force_dry: bool = False,
+                       confirmation: str = "") -> Tuple[bool, str]:
         if self._lock is None:
             self._lock = threading.Lock()
         if not self._vault or not self._vault.ready:
@@ -872,10 +875,12 @@ class OyunforGiftCard(_PluginBase):
             product_url = ""
         warm = self._warm
         if warm is not None:
-            if not warm.lock.acquire(blocking=False):
-                return False, "已有任务在进行中，请稍后再试"
+            warm.lock.acquire()
             if warm.state == "starting":
-                pass
+                if (self._actor(reply) != self._actor(warm.job.reply) or not confirmation
+                        or not secrets.compare_digest(warm.token, confirmation)):
+                    warm.lock.release()
+                    return False, "当前有其他选择正在预热，请重新选择面额并确认"
             elif warm.state == "closed" and not warm.fallback_claimed:
                 warm.fallback_claimed = True
                 warm.lock.release()
@@ -897,7 +902,7 @@ class OyunforGiftCard(_PluginBase):
                 return False, "已有任务在进行中，请稍后再试"
             if not dry_run and self._daily_limit and self.today_checkout_count() >= self._daily_limit:
                 return False, f"今天已达到准备结算上限 {self._daily_limit} 次，请先查看官网购物车"
-            # 快速模式仅控制预热。每次都读取候选编号，且仍由流程复核当次商品页。
+            # 每次读取候选编号，只有本次选择刚核验过的商品可以省去重复读取。
             want = amount or config_amount
             quick_item = self._quick_item(want) if want else None
             request = PurchaseRequest(amount=amount, product_url=product_url, quantity=quantity or self._quantity,
@@ -912,7 +917,8 @@ class OyunforGiftCard(_PluginBase):
                 warm.job.trigger = trigger
                 warm.job.started = time.monotonic()
                 self._job = warm.job
-                warm.inbox.put(request)
+                warm.request = request
+                warm.changed.set()
             else:
                 job = _Job("purchase", trigger, reply)
                 self._job = job
@@ -966,8 +972,10 @@ class OyunforGiftCard(_PluginBase):
             self.save_data("catalog", {"time": self._now_str(), "items": keep})
         return table
 
-    def refresh_catalog(self):
-        """每天凌晨：打开一次礼品卡分类页，刷新各面额的商品编号，顺便刷新登录状态 / Cloudflare 验证"""
+    def refresh_catalog(self, attempt: int = 1):
+        """每天只读分类页。与其他任务冲突时稍后再执行，不占用进行中的购买会话。"""
+        if not self._enabled or not self._quick_mode:
+            return
         if self._lock is None:
             self._lock = threading.Lock()
         if not self._vault or not self._vault.ready:
@@ -976,7 +984,18 @@ class OyunforGiftCard(_PluginBase):
         if "cookie" not in meta and not ("username" in meta and "password" in meta):
             return
         if not self._lock.acquire(blocking=False):
-            logger.info("Oyunfor：正在执行其他任务，跳过这次商品编号刷新")
+            if attempt >= KEEPALIVE_MAX_TRIES:
+                logger.info("Oyunfor：仍在执行其他任务，保留已有商品编号")
+                return
+            try:
+                add_plugin_once_job(
+                    self.__class__.__name__, CATALOG_RETRY_JOB, self.refresh_catalog,
+                    "Oyunfor 延后刷新商品编号", delay_seconds=KEEPALIVE_BUSY_DELAY,
+                    func_kwargs={"attempt": attempt + 1},
+                )
+                logger.info("Oyunfor：正在执行其他任务，稍后刷新商品编号")
+            except Exception as err:  # noqa
+                logger.warning(f"Oyunfor：安排商品编号刷新失败 - {type(err).__name__}")
             return
         self._start_worker(self._catalog_worker, name="oyunfor-catalog")
 
@@ -1000,9 +1019,17 @@ class OyunforGiftCard(_PluginBase):
             if session:
                 session.close()
 
-    def start_warmup(self, reply: Optional[dict]):
-        """机器人里点了面额，提前连上站点，等待用户确认后再改购物车。"""
-        if not self._quick_mode or self._warm is not None or self._job is not None:
+    def start_warmup(self, reply: Optional[dict], preview: PurchaseRequest, token: str):
+        """仅预读当前确认按钮对应的面额。改选也由原线程处理，不并发读写会话。"""
+        if not self._quick_mode or not token or self._job is not None:
+            return
+        warm = self._warm
+        if warm is not None:
+            with warm.lock:
+                if warm.state == "starting" and self._actor(warm.job.reply) == self._actor(reply):
+                    warm.preview = preview
+                    warm.token = token
+                    warm.changed.set()
             return
         if not self._vault or not self._vault.ready:
             return
@@ -1013,7 +1040,7 @@ class OyunforGiftCard(_PluginBase):
             self._lock = threading.Lock()
         if not self._lock.acquire(blocking=False):
             return
-        warm = _WarmSession(_Job("purchase", "按钮", reply))
+        warm = _WarmSession(_Job("purchase", "按钮", reply), preview, token)
         self._warm = warm
         self._start_worker(self._warm_worker, warm, name=f"oyunfor-warm-{warm.job.id}", on_release=warm.done.set)
 
@@ -1021,40 +1048,43 @@ class OyunforGiftCard(_PluginBase):
         warm = self._warm
         if warm is not None:
             warm.close()
-            try:
-                warm.inbox.put_nowait(None)
-            except Exception:  # noqa
-                pass
 
     def _warm_worker(self, warm: _WarmSession):
         job = warm.job
         recorder = self._make_recorder(job)
         creds: Dict[str, str] = {}
         session: Optional[Session] = None
-        prepared = None
         try:
-            recorder.note("只读预热，提前检查 Oyunfor 登录状态和余额")
             creds = self.read_secrets()
             session = self._new_session(recorder, creds)
-            if not warm.cancel.is_set():
-                prepared = prepare(session)
-        except Exception as err:  # noqa
-            recorder.note(f"预热没成功（不影响购买，购买时会重新连接）：{type(err).__name__}: {self._redact_proxy_creds(err)[:120]}")
-            prepared = None
-        request = None
+        except Exception as err:
+            recorder.note(f"预热连接失败，确认后重新连接（{type(err).__name__}）")
+        prepared = preview = None
         deadline = time.monotonic() + WARM_TTL
-        while request is None and time.monotonic() < deadline and not warm.cancel.is_set():
-            try:
-                request = warm.inbox.get(timeout=0.5)
-            except queue.Empty:
-                continue
-        if request is None:
+        while True:
             with warm.lock:
-                if warm.state == "used":
-                    # 正好在关的时候点了「购买」（请求在锁里放进来的）：用上
-                    request = warm.inbox.get_nowait()
-                else:
+                if warm.state != "starting":
+                    request = warm.request
+                    # 预读期间改选并立即确认时，旧面额的结果不能交给新请求。
+                    if warm.preview is not preview:
+                        prepared = None
+                    break
+                left = deadline - time.monotonic()
+                if left <= 0:
                     warm.state = "closed"
+                    request = None
+                    break
+                selection = warm.preview
+                warm.changed.clear()
+            if session is not None and selection is not preview:
+                preview = selection
+                try:
+                    prepared = prepare(session, request=preview)
+                except Exception as err:
+                    prepared = None
+                    recorder.note(f"预热没成功，确认后重新核对（{type(err).__name__}）")
+                continue
+            warm.changed.wait(timeout=left)
         if request is None:
             if session:
                 session.close()
@@ -1475,7 +1505,7 @@ class OyunforGiftCard(_PluginBase):
         actor = self._actor(reply)
         return actor is not None and (not job or self._actor(job.reply) == actor)
 
-    def _issue_confirmation(self, reply: Optional[dict], amount: int, quantity: int,
+    def _issue_confirmation(self, reply: Optional[dict], preview: PurchaseRequest,
                             force_dry: bool = False) -> str:
         actor = self._actor(reply)
         if actor is None:
@@ -1484,7 +1514,10 @@ class OyunforGiftCard(_PluginBase):
         token = secrets.token_hex(8)
         with self._confirm_lock:
             self._confirmations = {key: item for key, item in self._confirmations.items() if item[0] > now}
-            self._confirmations[actor] = (now + BUY_BUTTON_TTL, token, amount, quantity, self._dry_run, bool(force_dry))
+            self._confirmations[actor] = (now + BUY_BUTTON_TTL, token, preview.amount, preview.quantity,
+                                          self._dry_run, bool(force_dry))
+            # 同时发布按钮和预热目标，避免较早的选项迟到后覆盖新选择。
+            self.start_warmup(reply, preview, token)
         return token
 
     def _consume_confirmation(self, reply: dict, token: str, action: str, amount: int, quantity: int) -> bool:
@@ -1511,12 +1544,14 @@ class OyunforGiftCard(_PluginBase):
         if not notice:
             with self._confirm_lock:
                 self._confirmations.pop(self._actor(reply), None)
+            if self._can_control(reply):
+                self.stop_warmup()
         plugin_id = self.__class__.__name__
         amounts = self._menu_amounts()
         rows = [[{"text": f"{a} TL", "callback_data": f"[PLUGIN]{plugin_id}|pick:{a}:1"} for a in amounts[i:i + 4]]
                 for i in range(0, len(amounts), 4)]
         rows.append([{"text": "❌ 不买了", "callback_data": f"[PLUGIN]{plugin_id}|nobuy"}])
-        lines = ["选择面额并确认后，插件会核对实时商品并准备购物车。",
+        lines = ["选好面额后请确认加购。插件会核对实时商品，确认后才会改动购物车。",
                  "付款和 3DS 请在 Oyunfor 官网完成。",
                  f"也可发送 {self._cmd('')} 250，或 {self._cmd('')} 250 2 准备两张。"]
         if self._max_total:
@@ -1538,8 +1573,8 @@ class OyunforGiftCard(_PluginBase):
         item = self._quick_item(amount)
         price = (item or {}).get("price")
         estimate = price * quantity if price else None
-        self.start_warmup(reply)
-        stamp = self._issue_confirmation(reply, amount, quantity, force_dry=force_dry)
+        preview = PurchaseRequest(amount=amount, quantity=quantity, quick_item=item)
+        stamp = self._issue_confirmation(reply, preview, force_dry=force_dry)
         go = "dry" if self._dry_run or force_dry else "buy"
         rows = [
             [{"text": f"{'✓ ' if q == quantity else ''}{q} 张", "callback_data": f"[PLUGIN]{plugin_id}|pick:{amount}:{q}:{'dry' if force_dry else 'live'}"}
@@ -1603,7 +1638,7 @@ class OyunforGiftCard(_PluginBase):
         # 「开始准备购物车」也改在这条消息上（带一个取消按钮）
         start_reply = dict(reply, edit=edit) if edit else reply
         ok, message = self.start_purchase(amount=amount, quantity=quantity, reply=start_reply, trigger="按钮",
-                                          force_dry=action == "dry")
+                                          force_dry=action == "dry", confirmation=stamp)
         if not ok:
             again = [[{"text": "🔄 重新选面额", "callback_data": f"[PLUGIN]{plugin_id}|menu"}]]
             self.send(reply, "【Oyunfor】", message, buttons=again, force=True, edit=edit)
@@ -1881,7 +1916,7 @@ class OyunforGiftCard(_PluginBase):
         if self._keepalive_cron and not keep:
             logger.error(f"Oyunfor：检查 Cookie 的周期「{self._keepalive_cron}」无效，请填 cron 表达式，如 0 9 * * *")
         if keep:
-            # 定时检查 Cookie（顺便刷新登录状态和快速下单的商品编号）
+            # 保持用户原有的 Cookie 检查时间。
             services.append({
                 "id": f"{self.__class__.__name__}Keepalive",
                 "name": f"{self.plugin_name}（检查 Cookie）",
@@ -1889,12 +1924,12 @@ class OyunforGiftCard(_PluginBase):
                 "func": self.run_keepalive,
                 "kwargs": {},
             })
-        elif self._quick_mode:
-            # 快速下单：每天凌晨刷新一次各面额的商品编号
+        if self._quick_mode:
             services.append({
                 "id": f"{self.__class__.__name__}Catalog",
                 "name": f"{self.plugin_name}（刷新商品编号）",
-                "trigger": CronTrigger(hour=CATALOG_REFRESH_HOUR, minute=CATALOG_REFRESH_MINUTE),
+                "trigger": CronTrigger(hour=CATALOG_REFRESH_HOUR, minute=CATALOG_REFRESH_MINUTE,
+                                       timezone=settings.TZ),
                 "func": self.refresh_catalog,
                 "kwargs": {},
             })
@@ -1951,7 +1986,7 @@ class OyunforGiftCard(_PluginBase):
 
     def run_keepalive(self, attempt: int = 1):
         """
-        定时：用插件保存的登录状态打开 Oyunfor，看 Cookie 是否还有效（顺便刷新登录状态和快速下单的商品编号）。
+        定时用插件保存的登录状态打开 Oyunfor，检查 Cookie 是否有效。
         失效（自动重新登录也不行）才发消息；有效不打扰；网站打不开等没能确认时过一会儿再试，不发消息。
         """
         if not self._enabled:
@@ -1999,18 +2034,12 @@ class OyunforGiftCard(_PluginBase):
         creds: Dict[str, str] = {}
         session: Optional[Session] = None
         info: Dict[str, Any] = {"logged_in": None, "balance": None, "message": ""}
-        catalog: Dict[int, Dict[str, Any]] = {}
         try:
             creds = self.read_secrets()
             session = self._new_session(recorder, creds)
             # 没登录时有账号密码会自动重新登录（要邮箱验证码时会发消息问你）
             info = check_account(session, login=self._login_of(creds), interaction=_PluginInteraction(self, job))
             if info.get("logged_in") is not False:
-                if self._quick_mode:
-                    try:
-                        catalog = self._save_catalog(read_catalog(session))
-                    except Exception as err:  # noqa
-                        recorder.note(f"刷新商品编号没成功（不影响检查）：{type(err).__name__}")
                 self._save_state(session, keep=True)
             else:
                 # 登录状态已失效：丢掉保存的状态，下次用安全录入里的 Cookie 重新开始
@@ -2031,7 +2060,7 @@ class OyunforGiftCard(_PluginBase):
         if logged is True:
             balance = info.get("balance")
             logger.info("Oyunfor：Cookie 检查通过（已登录" + (f"，余额 {balance:.2f} TL" if isinstance(balance, (int, float))
-                                                       else "") + "）" + (f"，商品编号已刷新 {len(catalog)} 个" if catalog else ""))
+                                                       else "") + "）")
         elif logged is False:
             self.notify_cookie_invalid(info)
         else:
@@ -2135,9 +2164,8 @@ class OyunforGiftCard(_PluginBase):
                      model="direct", label="直连模式"),
                 hint(3, "VSwitch", "浏览器里点击之间的停顿缩短到约 30%；遇到网站拦截再关掉", model="fast_mode",
                      label="快速模式"),
-                hint(6, "VSwitch", "选面额时只读预热。每次加购前都会核对实时商品。"
-                                   "检查 Cookie 时顺便刷新商品编号（不检查时凌晨 "
-                                   f"{CATALOG_REFRESH_HOUR:02d}:{CATALOG_REFRESH_MINUTE:02d} 刷新）",
+                hint(6, "VSwitch", f"每天 {CATALOG_REFRESH_HOUR:02d}:{CATALOG_REFRESH_MINUTE:02d} 按 MoviePilot 时区刷新商品编号。"
+                                   f"选固定面额时提前核对实时商品，有效期 {PRODUCT_CHECK_TTL} 秒。确认后仍会检查购物车。",
                      model="quick_mode", label="只读预热"),
             ]},
             {"component": "VRow", "content": [
@@ -2276,7 +2304,7 @@ class OyunforGiftCard(_PluginBase):
         return blocks
 
     def stop_service(self):
-        """停止预热浏览器并取消宿主保活重试任务。"""
+        """关闭预热连接并取消延后的定时任务。"""
         job = self._job
         if job is not None:
             job.cancel.set()
@@ -2286,6 +2314,10 @@ class OyunforGiftCard(_PluginBase):
                 pass
         self.stop_warmup()
         self._cancel_keepalive_timer()
+        try:
+            remove_plugin_once_job(self.__class__.__name__, CATALOG_RETRY_JOB)
+        except Exception as err:  # noqa
+            logger.debug(f"Oyunfor：取消商品编号刷新失败 - {type(err).__name__}")
         try:
             remove_plugin_once_job(self.__class__.__name__, "oyunfor_purchase_once")
         except Exception:  # noqa

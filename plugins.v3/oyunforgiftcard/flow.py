@@ -1,6 +1,7 @@
 """核对实时 App Store 商品并准备手动结算，不依赖 MoviePilot。"""
 import re
 import time
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -12,6 +13,7 @@ from .shop import (CATEGORY_PATH, OYUNFOR_CART_PATH, FlowError, Interaction, Oyu
                    PurchaseRequest, PurchaseResult, StepRecorder, apple_card_face, fixed_candidates, fold, recorded_item)
 
 WARM_CART_TTL = 30
+PRODUCT_CHECK_TTL = 15
 
 SITE_HINTS = (
     (r"(bakiye(niz)? yetersiz|yetersiz bakiye)", "余额不足"),
@@ -267,6 +269,103 @@ def _cart_contents(cart: Cart) -> tuple:
     return rows, cart.total, cart.due, cart.currency, cart.mode, cart.stock_problem, cart.needs_input
 
 
+def _ensure_cart(session: Session, cart: Cart):
+    if cart.logged_in is not True or cart.mode == "guest":
+        raise FlowError("login_required", "无法确认购物车已登录，请在网站核对登录状态")
+    actual, origin = urlparse(cart.url), urlparse(session.base_url)
+    if ((actual.scheme, actual.netloc) != (origin.scheme, origin.netloc)
+            or actual.path.rstrip("/") != OYUNFOR_CART_PATH or actual.params):
+        raise FlowError("failed", "未能核实 Oyunfor 购物车页面，请在网站核对")
+    if cart.evidence_conflict or (not cart.items and any(value not in (None, 0) for value in (cart.total, cart.due))):
+        raise FlowError("failed", "购物车信息缺失或互相矛盾，请先在网站核对")
+    if cart.items and (cart.total is None or cart.due is None):
+        raise FlowError("failed", "无法核实购物车总额或应付金额，请在网站核对")
+
+
+@dataclass(frozen=True)
+class _CatalogSelection:
+    amount: Optional[int]
+    base_url: str
+    path: str
+    product_url: str
+    saved_id: str
+    saved_type: str
+    saved_name: str
+
+
+def _catalog_selection(session: Session, request: PurchaseRequest) -> _CatalogSelection:
+    amount = request.amount or request.pick_amount
+    saved = request.quick_item if amount else None
+    if not saved or not saved.get("id") or saved.get("custom"):
+        saved = (recorded_item(amount) if amount else None) or {}
+    path = request.product_url or session.overrides.get("category_url") or CATEGORY_PATH
+    return _CatalogSelection(amount, session.base_url, path, request.product_url, str(saved.get("id") or ""),
+                             str(saved.get("type") or ""), fold(str(saved.get("title") or saved.get("name") or "")))
+
+
+@dataclass(frozen=True)
+class _VerifiedItem:
+    selection: _CatalogSelection
+    cart: Cart
+    session: Session
+    api: OyunforApi
+    source: str = field(repr=False)
+    at: float
+    item: Dict[str, Any]
+    price: Decimal
+
+    def is_current(self, session: Session) -> bool:
+        return (session is self.session and session.api is self.api and session.base_url == self.selection.base_url
+                and self.api.pages.get("catalog") == self.source
+                and 0 <= time.monotonic() - self.at <= PRODUCT_CHECK_TTL)
+
+
+def _resolve_item(session: Session, selection: _CatalogSelection) -> Dict[str, Any]:
+    amount = selection.amount
+    if selection.saved_id:
+        session.note(f"读取已记录的 {amount} TL 商品编号 {selection.saved_id}，正在核对实时商品页")
+    items = session.call(lambda api: api.catalog(selection.path))
+    session.catalog_seen = items
+    candidates = fixed_candidates(items)
+    if amount is None:
+        if not selection.product_url or len(items) != 1 or len(candidates) != 1:
+            raise FlowError("failed", "商品页上没有唯一可核实的固定面额，请指定面额或确认商品链接")
+        amount = next(iter(candidates))
+    options = candidates.get(amount, [])
+    if selection.saved_id:
+        matches = [item for item in options if item["id"] == selection.saved_id
+                   and item["type"] == selection.saved_type and fold(item["title"]) == selection.saved_name]
+        if len(matches) == 1:
+            session.note(f"已在实时商品页核实编号、名称和 {amount} TL 面额")
+            return dict(matches[0], face=amount)
+        session.note("已记录的商品编号、名称或面额未能核实，改用实时商品解析")
+    if len(options) == 1:
+        session.note(f"找到可核实的实时商品编号 {options[0]['id']}（{amount} TL）")
+        return dict(options[0], face=amount)
+    if options:
+        raise FlowError("failed", f"实时商品页有多个 {amount} TL 礼品卡，请手动确认商品链接")
+    has_fixed_listing = any(apple_card_face(str(item.get("name") or "")) == amount for item in items)
+    if not selection.saved_id and not has_fixed_listing:
+        custom = find_custom_item(items, amount)
+        if custom:
+            return dict(custom, face=amount)
+    page = fold(session.api.pages.get("catalog"))
+    sold_out = "stocknotify" in page or "stok gelince" in page
+    faces = "、".join(f"{face} TL" for face in sorted(candidates))
+    available = f"。可识别的固定面额有 {faces}" if faces else ""
+    message = f"实时商品页上无法核实 {amount} TL App Store 礼品卡，请手动确认{available}"
+    raise FlowError("out_of_stock" if sold_out else "failed", message)
+
+
+def _read_verified_item(session: Session, selection: _CatalogSelection, initial: Cart) -> _VerifiedItem:
+    item = _resolve_item(session, selection)
+    price = _lira(item.get("price"))
+    if price is None:
+        raise FlowError("failed", "实时商品页售价无法核实，请手动确认")
+    api = session.api
+    return _VerifiedItem(selection, initial, session, api, api.pages["catalog"], time.monotonic(), item, price)
+
+
 class _Run:
     def __init__(self, session: Session, request: PurchaseRequest, interaction: Interaction,
                  login: Optional[Tuple[str, str]], clear_cart: bool):
@@ -302,65 +401,10 @@ class _Run:
                 return
             time.sleep(min(left, 0.25))
 
-    def resolve_item(self, path: str) -> Dict[str, Any]:
-        request = self.request
-        amount = request.amount or request.pick_amount
-        seed = recorded_item(amount) if amount else None
-        saved = request.quick_item if amount else None
-        if not saved or not saved.get("id") or saved.get("custom"):
-            saved = seed
-        if saved:
-            self.note(f"读取已记录的 {amount} TL 商品编号 {saved['id']}，正在核对实时商品页")
-        items = self.session.call(lambda api: api.catalog(path))
-        self.session.catalog_seen = items
-        candidates = fixed_candidates(items)
-        if amount is None:
-            if not request.product_url or len(items) != 1 or len(candidates) != 1:
-                raise FlowError("failed", "商品页上没有唯一可核实的固定面额，请指定面额或确认商品链接")
-            amount = next(iter(candidates))
-        options = candidates.get(amount, [])
-        if saved:
-            saved_name = fold(str(saved.get("title") or saved.get("name") or ""))
-            matches = [item for item in options if item["id"] == str(saved["id"])
-                       and item["type"] == str(saved.get("type") or "")
-                       and fold(item["title"]) == saved_name]
-            if len(matches) == 1:
-                self.note(f"已在实时商品页核实编号、名称和 {amount} TL 面额")
-                return dict(matches[0], face=amount)
-            self.note("已记录的商品编号、名称或面额未能核实，改用实时商品解析")
-        if len(options) == 1:
-            self.note(f"找到可核实的实时商品编号 {options[0]['id']}（{amount} TL）")
-            return dict(options[0], face=amount)
-        if options:
-            raise FlowError("failed", f"实时商品页有多个 {amount} TL 礼品卡，请手动确认商品链接")
-        has_fixed_listing = any(apple_card_face(str(item.get("name") or "")) == amount for item in items)
-        if saved is None and not has_fixed_listing:
-            custom = find_custom_item(items, amount)
-            if custom:
-                return dict(custom, face=amount)
-        page = fold(self.session.api.pages.get("catalog"))
-        sold_out = "stocknotify" in page or "stok gelince" in page
-        faces = "、".join(f"{face} TL" for face in sorted(candidates))
-        available = f"。可识别的固定面额有 {faces}" if faces else ""
-        message = f"实时商品页上无法核实 {amount} TL App Store 礼品卡，请手动确认{available}"
-        raise FlowError("out_of_stock" if sold_out else "failed", message)
-
     def check_limit(self, total: Decimal):
         limit = self.request.max_total
         if limit and total > Decimal(str(limit)):
             raise FlowError("limit", f"商品总额 {total:.2f} TL 超过单笔上限 {limit:.2f} TL")
-
-    def ensure_cart(self, cart: Cart):
-        if cart.logged_in is not True or cart.mode == "guest":
-            raise FlowError("login_required", "无法确认购物车已登录，请在网站核对登录状态")
-        actual, origin = urlparse(cart.url), urlparse(self.session.base_url)
-        if ((actual.scheme, actual.netloc) != (origin.scheme, origin.netloc)
-                or actual.path.rstrip("/") != OYUNFOR_CART_PATH or actual.params):
-            raise FlowError("failed", "未能核实 Oyunfor 购物车页面，请在网站核对")
-        if cart.evidence_conflict or (not cart.items and any(value not in (None, 0) for value in (cart.total, cart.due))):
-            raise FlowError("failed", "购物车信息缺失或互相矛盾，请先在网站核对")
-        if cart.items and (cart.total is None or cart.due is None):
-            raise FlowError("failed", "无法核实购物车总额或应付金额，请在网站核对")
 
     def initial_cart(self, prepared: Optional[Dict[str, Any]]) -> Cart:
         if prepared and self.session.api is not None:
@@ -369,18 +413,18 @@ class _Run:
             if (isinstance(cart, Cart) and cart is self.session.api.last_cart and not cart.items
                     and isinstance(read_at, (int, float)) and 0 <= time.monotonic() - read_at <= WARM_CART_TTL):
                 try:
-                    self.ensure_cart(cart)
+                    _ensure_cart(self.session, cart)
                 except FlowError:
                     pass
                 else:
                     self.note("使用预热空购物车作为比较基准，写入前会重新核对实时购物车")
                     return cart
         cart = self.session.connect(self.login, self.interaction, verify_timeout=self.request.verify_timeout)
-        self.ensure_cart(cart)
+        _ensure_cart(self.session, cart)
         return cart
 
     def verify_cart(self, cart: Cart, product: Product):
-        self.ensure_cart(cart)
+        _ensure_cart(self.session, cart)
         if cart.stock_problem:
             raise FlowError("out_of_stock", "购物车显示商品缺货")
         if cart.needs_input:
@@ -422,34 +466,38 @@ class _Run:
                 return rendered
         raise FlowError("failed", "购物车缺少可核实的结算按钮，请在网站查看")
 
-    def prepare_cart(self, initial: Cart, product: Product) -> Cart:
+    def check_product_verification(self, evidence: _VerifiedItem):
+        self.check_cancelled()
+        if not evidence.is_current(self.session):
+            raise FlowError("failed", "实时商品核验已过期或连接发生变化，请重新确认商品和购物车")
+
+    def prepare_cart(self, evidence: _VerifiedItem, product: Product) -> Cart:
         cart = self.session.call(lambda api: api.cart())
-        self.ensure_cart(cart)
+        _ensure_cart(self.session, cart)
+        self.check_product_verification(evidence)
         if cart.find(self.item["id"]):
             self.note("购物车已有同编号商品，核对现有购物车")
             return self.verify_checkout(cart, product)
-        if _cart_contents(cart) != _cart_contents(initial):
+        if _cart_contents(cart) != _cart_contents(evidence.cart):
             raise FlowError("failed", "购物车在核对商品期间有变化，请先在 Oyunfor 核对购物车")
         if cart.items:
             if not self.clear_cart:
                 raise FlowError("failed", "购物车里已有其他商品，请在网站核对购物车")
-            self.check_cancelled()
-            api = self.session.connect_api()
+            api = evidence.api
             initial_read = api.last_cart
-            removed = api.clear(cart, check_cancelled=self.check_cancelled)
+            removed = api.clear(cart, check_cancelled=lambda: self.check_product_verification(evidence))
             cart = api.last_cart
             if cart is None or cart is initial_read:
                 cart = self.session.call(lambda api: api.cart())
-            self.ensure_cart(cart)
+            _ensure_cart(self.session, cart)
             if cart.items:
                 raise FlowError("failed", "清理后购物车仍有商品，请在网站核对")
             self.note(f"已按设置清除购物车中的 {removed} 行旧商品")
-        self.check_cancelled()
         self.note(f"加入购物车：{self.item['title']}（编号 {self.item['id']}）× {self.quantity}")
+        self.check_product_verification(evidence)
         add_error = None
         try:
-            self.session.connect_api().add(self.item["id"], self.item["type"], self.quantity,
-                                           self.item.get("tutar") or "0")
+            evidence.api.add(self.item["id"], self.item["type"], self.quantity, self.item.get("tutar") or "0")
         except SiteError as err:
             add_error = err
             self.note(f"加购响应异常：{err.message}。接下来只读取购物车核对")
@@ -479,17 +527,20 @@ class _Run:
             connected = self.initial_cart(prepared)
             self.check_cancelled()
             result.balance = connected.balance
-            path = request.product_url or session.overrides.get("category_url") or CATEGORY_PATH
-            self.item = self.resolve_item(path)
-            product = Product(url=path, title=self.item["title"], price=self.item["price"],
+            selection = _catalog_selection(session, request)
+            evidence = prepared.get("product") if prepared else None
+            if (isinstance(evidence, _VerifiedItem) and evidence.selection == selection and evidence.cart is connected
+                    and evidence.is_current(session)):
+                self.note("使用刚刚核实的固定面额商品信息，正在确认当前购物车")
+            else:
+                evidence = _read_verified_item(session, selection, connected)
+            self.item = evidence.item
+            product = Product(url=selection.path, title=self.item["title"], price=self.item["price"],
                               face_value=self.item["face"], in_stock=True)
             result.product = product
-            price = _lira(product.price)
-            if price is None:
-                raise FlowError("failed", "实时商品页售价无法核实，请手动确认")
-            self.check_limit(price * self.quantity)
+            self.check_limit(evidence.price * self.quantity)
             self.check_cancelled()
-            cart = self.prepare_cart(connected, product)
+            cart = self.prepare_cart(evidence, product)
             self.check_cancelled()
             result.total = cart.total
             result.due = cart.due
@@ -529,8 +580,9 @@ def run_purchase(session: Session, request: PurchaseRequest, interaction: Intera
 
 
 def prepare(session: Session, login: Optional[Tuple[str, str]] = None, clear_cart: bool = False,
-            open_browser: bool = False, estimated_total: Optional[float] = None) -> Optional[Dict[str, Any]]:
-    """确认前只读预热连接。购物车的任何改动和需要交互的登录都留给正式任务。"""
+            open_browser: bool = False, estimated_total: Optional[float] = None,
+            *, request: Optional[PurchaseRequest] = None) -> Optional[Dict[str, Any]]:
+    """确认前只读取购物车以及所选固定面额的实时商品页。"""
     try:
         session.connect_api()
         cart = session.call(lambda api: api.cart())
@@ -540,8 +592,21 @@ def prepare(session: Session, login: Optional[Tuple[str, str]] = None, clear_car
     if not cart.logged_in:
         session.note("预热：未确认登录，留给正式购买时处理")
         return None
+    prepared: Dict[str, Any] = {"cart": cart, "at": time.monotonic()}
+    if request is not None and not cart.items:
+        selection = _catalog_selection(session, request)
+        api = session.api
+        if selection.amount and selection.saved_id:
+            try:
+                _ensure_cart(session, cart)
+                evidence = _read_verified_item(session, selection, cart)
+            except (FlowError, SiteError) as err:
+                session.note(f"预热商品核对未完成：{err.message}，确认后重新读取商品页")
+            else:
+                if evidence.api is api and api.last_cart is cart and not evidence.item.get("custom"):
+                    prepared["product"] = evidence
     session.note("预热完成：已确认登录，未修改购物车")
-    return {"cart": cart, "at": time.monotonic()}
+    return prepared
 
 
 def check_account(session: Session, login: Optional[Tuple[str, str]] = None,
