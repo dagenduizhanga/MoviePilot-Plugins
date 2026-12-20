@@ -39,9 +39,9 @@ from .browser import add_cookies, launch_browser, playwright_proxy
 from .flow import PRODUCT_CHECK_TTL, Session, check_account, prepare, read_catalog, run_purchase
 from .secure_dialog import secure_onclick
 from .secure_page import FIELDS, SECURITY_HEADERS, mask_value, validate
-from .shop import (BASE_URL, CATEGORY_PATH, OYUNFOR_CART_PATH, RECORDED_PRODUCT_IDS, Interaction, OyunforShop,
-                   PurchaseRequest, PurchaseResult, StepRecorder, apple_card_range, load_overrides, mask_card_text,
-                   mask_code, parse_catalog, parse_cookie, recorded_item)
+from .shop import (BASE_URL, CATEGORY_PATH, FIXED_PRODUCT_PATHS, OYUNFOR_CART_PATH, RECORDED_PRODUCT_IDS,
+                   Interaction, OyunforShop, PurchaseRequest, PurchaseResult, StepRecorder, apple_card_range,
+                   load_overrides, mask_card_text, mask_code, parse_catalog, parse_cookie, recorded_item)
 from .vault import ENV_NAME, MIN_SECRET_LENGTH, Vault, VaultError, generate_secret
 
 BASE_PLUGIN_ID = "Oyunfor" + "GiftCard"
@@ -55,6 +55,8 @@ MENU_AMOUNTS = tuple(sorted(RECORDED_PRODUCT_IDS))
 BUY_BUTTON_TTL = 600
 # 快速下单：点了面额后提前准备好的浏览器最多等多久（秒），等不到「购买」就关掉
 WARM_TTL = 180
+# 「开始准备」消息和查车并行，结果通知前最多等这段时间，避免消息顺序颠倒。
+START_NOTICE_JOIN_TIMEOUT = 5.0
 # 按 MoviePilot 时区独立刷新商品编号，不依赖 Cookie 检查周期。
 CATALOG_REFRESH_HOUR, CATALOG_REFRESH_MINUTE = 5, 0
 CATALOG_RETRY_JOB = "oyunfor_catalog_retry"
@@ -187,7 +189,7 @@ class OyunforGiftCard(_PluginBase):
     # 插件图标
     plugin_icon = "oyunforgiftcard.png"
     # 插件版本
-    plugin_version = "2.3.1"
+    plugin_version = "2.3.2"
     # 插件作者
     plugin_author = "dagenduizhanga"
     # 作者主页
@@ -873,6 +875,23 @@ class OyunforGiftCard(_PluginBase):
                 return False, "商品链接格式不正确"
         if product_url and product_url.rstrip("/") == DEFAULT_PRODUCT_URL:
             product_url = ""
+        if amount is None and product_url:
+            path = urlparse(product_url).path.rstrip("/")
+            matches = [face for face, detail in FIXED_PRODUCT_PATHS.items() if path == detail]
+            if len(matches) == 1:
+                amount = matches[0]
+        if amount not in MENU_AMOUNTS:
+            return False, "只支持固定面额：100、250、500、1000、1250、1500、1750 或 2000 TL"
+        if product_url:
+            requested_path = urlparse(product_url).path.rstrip("/")
+            allowed_paths = {CATEGORY_PATH, *FIXED_PRODUCT_PATHS.values()}
+            if requested_path not in allowed_paths:
+                return False, "只允许使用 Oyunfor App Store 固定面额详情页或分类页"
+            expected_path = FIXED_PRODUCT_PATHS.get(amount)
+            if requested_path != CATEGORY_PATH and requested_path != expected_path:
+                return False, f"{amount} TL 的商品链接与固定面额不一致"
+        if not product_url or urlparse(product_url).path.rstrip("/") == CATEGORY_PATH:
+            product_url = self._fixed_product_url(amount)
         warm = self._warm
         if warm is not None:
             warm.lock.acquire()
@@ -935,7 +954,8 @@ class OyunforGiftCard(_PluginBase):
 
     def _start_message(self, amount: Optional[int], product_url: str, request: PurchaseRequest,
                        dry_run: bool) -> str:
-        shown_url = "" if product_url.rstrip("/") == DEFAULT_PRODUCT_URL else product_url
+        detail_urls = {self._fixed_product_url(face).rstrip("/") for face in MENU_AMOUNTS}
+        shown_url = "" if product_url.rstrip("/") in {DEFAULT_PRODUCT_URL.rstrip("/"), *detail_urls} else product_url
         target = (f"{amount} TL（{shown_url}）" if amount and shown_url else shown_url or f"{amount} TL")
         what = "演练" if dry_run else "准备结算"
         return f"开始{what}：{target} × {request.quantity}（手动付款）"
@@ -954,6 +974,10 @@ class OyunforGiftCard(_PluginBase):
         except (AttributeError, TypeError, ValueError):
             logger.warning("Oyunfor：无法读取商品缓存，将核对实时商品页")
             return recorded_item(amount)
+
+    def _fixed_product_url(self, amount: Optional[int]) -> str:
+        path = FIXED_PRODUCT_PATHS.get(amount) if amount is not None else None
+        return f"{self._base_url.rstrip('/')}{path}" if path else ""
 
     def _save_catalog(self, items: List[Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
         table = parse_catalog(items)
@@ -1266,6 +1290,7 @@ class OyunforGiftCard(_PluginBase):
         :param handover: 复用预热线程的连接，确认后再准备购物车
         """
         result: Optional[PurchaseResult] = None
+        start_notice_thread: Optional[threading.Thread] = None
         handover = handover or {}
         recorder = handover.get("recorder") or self._make_recorder(job)
         try:
@@ -1278,8 +1303,18 @@ class OyunforGiftCard(_PluginBase):
                 # 按钮触发：把确认消息原地改成「开始」，只用这一次，之后的验证 / 结果消息照常新发
                 edit = job.reply.pop("edit", None)
                 cancel = [[{"text": "❌ 取消购买", "callback_data": f"[PLUGIN]{self.__class__.__name__}|cancel"}]]
-                self.send(job.reply, f"【Oyunfor 开始{what}】", f"{target} × {request.quantity}",
-                          buttons=cancel if edit else None, edit=edit)
+                notice_reply = dict(job.reply)
+                notice_title = f"【Oyunfor 开始{what}】"
+                notice_text = f"{target} × {request.quantity}"
+                notice_buttons = cancel if edit else None
+                start_notice_thread = threading.Thread(
+                    target=self.send,
+                    args=(notice_reply, notice_title, notice_text),
+                    kwargs={"buttons": notice_buttons, "edit": edit},
+                    daemon=True,
+                    name=f"oyunfor-notice-{job.id}",
+                )
+                start_notice_thread.start()
             # 敏感信息只在这里解密，任务结束即丢弃
             creds = handover.get("creds") or self.read_secrets()
             session: Optional[Session] = handover.get("session")
@@ -1307,6 +1342,10 @@ class OyunforGiftCard(_PluginBase):
                 result = PurchaseResult(status="error", message=f"任务异常（{type(err).__name__}）",
                                         steps=list(recorder.steps))
         finally:
+            if start_notice_thread is not None and start_notice_thread.is_alive():
+                start_notice_thread.join(timeout=START_NOTICE_JOIN_TIMEOUT)
+                if start_notice_thread.is_alive():
+                    logger.warning("Oyunfor：开始消息仍在发送，继续交付结果通知")
             self.release_text_input(job)
             try:
                 self._finish_purchase(job, request, result, recorder)
@@ -1569,11 +1608,15 @@ class OyunforGiftCard(_PluginBase):
         if self._actor(reply) is None:
             self.send(reply, "【Oyunfor】", "缺少完整会话身份，请使用同一消息渠道发送命令", force=True, save_history=False)
             return
+        if amount not in MENU_AMOUNTS:
+            self.send(reply, "【Oyunfor】", "只支持八个固定面额，不能购买自定义金额卡", force=True, save_history=False)
+            return
         plugin_id = self.__class__.__name__
         item = self._quick_item(amount)
         price = (item or {}).get("price")
         estimate = price * quantity if price else None
-        preview = PurchaseRequest(amount=amount, quantity=quantity, quick_item=item)
+        preview = PurchaseRequest(amount=amount, product_url=self._fixed_product_url(amount),
+                                  quantity=quantity, quick_item=item)
         stamp = self._issue_confirmation(reply, preview, force_dry=force_dry)
         go = "dry" if self._dry_run or force_dry else "buy"
         rows = [
@@ -1671,9 +1714,10 @@ class OyunforGiftCard(_PluginBase):
                 self.send(reply, "【Oyunfor】", f"{error}\n用法：{self._cmd('')} [面额] [数量] [dry]，如 {self._cmd('')} 250 1；只发 {self._cmd('')} 会弹出面额按钮", force=True)
                 return
             # 演练同样会写入购物车。消息命令一律先确认面额，不能直接使用定时任务的默认值。
-            if url or amount is None or not 100 <= amount <= 2000:
-                self.send(reply, "【Oyunfor】", f"请指定 100 至 2000 TL 的面额后确认加购，例如 {self._cmd('')} 250 2。"
-                          "消息命令不接受商品链接。", force=True, save_history=False)
+            if url or amount not in MENU_AMOUNTS:
+                self.send(reply, "【Oyunfor】", f"只支持固定面额 100、250、500、1000、1250、1500、1750、2000 TL。"
+                          f"请使用 {self._cmd('')} 250 2 确认加购，消息命令不接受商品链接。", force=True,
+                          save_history=False)
                 return
             self.send_buy_confirm(reply, amount, quantity, force_dry=force_dry)
         elif name == "code":

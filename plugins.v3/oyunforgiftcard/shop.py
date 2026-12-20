@@ -22,6 +22,17 @@ from .browser import redact_credentials
 BASE_URL = "https://www.oyunfor.com"
 # App Store 礼品卡分类页与商品页地址规律（来自公开的商品链接）
 CATEGORY_PATH = "/apple-store/apple-store-itunes-gift-card"
+# 固定面额详情页。分类页只用于每日刷新记录，购买核验优先走这里。
+FIXED_PRODUCT_PATHS = {
+    100: CATEGORY_PATH + "/100-tl-tutarinda-app-store-itunes-hediye-karti",
+    250: CATEGORY_PATH + "/250-tl-tutarinda-app-store-itunes-hediye-karti",
+    500: CATEGORY_PATH + "/500-tl-tutarinda-app-store-itunes-hediye-karti",
+    1000: CATEGORY_PATH + "/1000-tl-tutarinda-app-store-itunes-hediye-karti",
+    1250: CATEGORY_PATH + "/1250-tl-tutarinda-app-store-itunes-hediye-karti",
+    1500: CATEGORY_PATH + "/1500-tl-tutarinda-app-store-itunes-hediye-karti",
+    1750: CATEGORY_PATH + "/1750-tl-tutarinda-app-store-itunes-hediye-karti",
+    2000: CATEGORY_PATH + "/2000-tl-tutarinda-app-store-itunes-hediye-karti",
+}
 LOGIN_PATHS = ("/giris", "/giris-yap", "/uye-girisi", "/login", "/hesabim/giris")
 
 # App Store / iTunes 兑换码：16 位，以 X 开头；也兼容 4-4-4-4 分组写法

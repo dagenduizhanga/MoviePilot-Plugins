@@ -514,9 +514,19 @@ def parse_catalog_html(html: str, *, detail: bool = False) -> List[Dict[str, Any
         collector.close()
     except Exception:  # noqa
         return []
-    if any(re.match(r"^(?:giris(?: yap)?|uye girisi|login|sign in|just a moment|access denied|"
-                    r"(?:404|403|500)(?:\b|$)|sayfa bulunamadi)\b", fold(text))
-           for key in ("@title", "@h1") for _, text in collector.captured.get(key, [])):
+    def error_heading(text: str) -> bool:
+        value = fold(text).strip()
+        if re.match(r"^(?:giris(?: yap)?|uye girisi|login|sign in|just a moment|access denied|sayfa bulunamadi)\b",
+                    value):
+            return True
+        if re.match(r"^(?:404|403|500)\s*[:.-]", value):
+            return True
+        return bool(re.fullmatch(
+            r"(?:404|403|500)(?:\s+(?:error|not found|forbidden|internal server error|service unavailable))?",
+            value))
+
+    if any(error_heading(text) for key in ("@title", "@h1")
+           for _, text in collector.captured.get(key, [])):
         return []
     has_product_grid = any("products" in _classes(attrs) for _, attrs in collector.tags)
     displayed_names: Dict[int, set] = {}
