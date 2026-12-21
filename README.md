@@ -7,7 +7,7 @@
 | 插件 | 目录 | 说明 |
 | --- | --- | --- |
 | [NodeSeek签到（过盾版）](plugins.v3/nodeseekcheckin/README.md) | `plugins.v3/nodeseekcheckin` | NodeSeek 每日签到，直连被 Cloudflare 拦截时自动用浏览器过盾或 FlareSolverr |
-| [Oyunfor 礼品卡购买](plugins.v3/oyunforgiftcard/README.md) | `plugins.v3/oyunforgiftcard` | 实时核对土耳其区 App Store 礼品卡，准备购物车。付款与 3DS 验证由本人在官网完成 |
+| [Oyunfor 礼品卡购买](plugins.v3/oyunforgiftcard/README.md) | `plugins.v3/oyunforgiftcard` | 土耳其区 App Store 礼品卡购买，默认演练模式，支持余额、银行卡或币安补差额 |
 
 ## 安装
 
@@ -20,7 +20,7 @@
    也可以用环境变量：在 `PLUGIN_MARKET` 里追加这个地址（多个地址用英文逗号分隔）。
 2. MoviePilot V3 会从 `package.v3.json` 读取插件并安装 `plugins.v3/<插件ID小写>/`。
 3. 如果之前装过已停更的 `NodeSeek论坛签到`（madrays/nodeseeksign），请先停用或卸载，避免重复签到。
-4. Oyunfor 请先设置 `OYUNFOR_SECRET`。演练会修改购物车。所有模式均在付款前停止。NodeSeek 和 Oyunfor 的依赖由各自目录的 `pyproject.toml` 声明。
+4. Oyunfor 请先设置 `OYUNFOR_SECRET`；插件默认开启演练模式，不会扣款。NodeSeek 和 Oyunfor 的依赖由各自目录的 `pyproject.toml` 声明。
 
 ## 发布内容
 

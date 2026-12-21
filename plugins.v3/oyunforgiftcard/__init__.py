@@ -1,7 +1,14 @@
-"""Oyunfor 土耳其区 App Store 礼品卡。
+"""
+Oyunfor App Store 礼品卡自动购买
 
-选面额时可提前核对实时商品，确认后检查购物车并准备手动结算。
-插件只处理 Oyunfor 登录验证，不提交订单、付款或银行验证。
+在 oyunfor.com 购买 App Store & iTunes 礼品卡（土耳其区，TL 面额），取回兑换码后推送给你。
+- 购物车和余额下单优先使用网站接口，按需启动浏览器，确认前只读预热；
+- 付款前核对购物车，提交结果不明确时只读查询，分批到码时报告实际数量；
+- 付款方式：账户余额（默认）、币安支付（推送付款码给你）、银行卡（3D Secure 转发给你）；
+- 需要验证时推送消息，写明是「在 App 里确认」还是「回复验证码」；登录要邮箱验证码时同样转发；
+- 安全：账号、密码、Cookie、卡信息、登录状态、兑换码、运行截图全部 AES-256-GCM 加密保存，
+  密钥只来自环境变量 OYUNFOR_SECRET；敏感信息在一次性的「安全录入页」填写，不经过设置数据库；
+- 默认开启「演练模式」：走到付款前一步就停下，不会扣款。
 """
 import base64
 import ipaddress
@@ -16,7 +23,7 @@ import time
 import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import pytz
@@ -34,14 +41,13 @@ from app.sdk.scheduler import add_plugin_once_job, remove_plugin_once_job
 from app.sdk.security import verify_token
 from app.schemas.types import EventType, MessageType
 
-from .api import HttpTransport, clean_cookies, cookie_domain, cookie_domain_for, find_custom_item
+from .api import RANGE_NAME_RE, HttpTransport, clean_cookies, cookie_domain, cookie_domain_for, find_custom_item
 from .browser import add_cookies, launch_browser, playwright_proxy
-from .flow import PRODUCT_CHECK_TTL, Session, check_account, prepare, read_catalog, run_purchase
+from .flow import Session, check_account, prepare, read_catalog, run_purchase
 from .secure_dialog import secure_onclick
 from .secure_page import FIELDS, SECURITY_HEADERS, mask_value, validate
-from .shop import (BASE_URL, CATEGORY_PATH, FIXED_PRODUCT_PATHS, OYUNFOR_CART_PATH, RECORDED_PRODUCT_IDS,
-                   Interaction, OyunforShop, PurchaseRequest, PurchaseResult, StepRecorder, apple_card_range,
-                   load_overrides, mask_card_text, mask_code, parse_catalog, parse_cookie, recorded_item)
+from .shop import (BASE_URL, CATEGORY_PATH, CardInfo, Interaction, OyunforShop, PurchaseRequest, PurchaseResult,
+                   StepRecorder, load_overrides, mask_card_text, mask_code, parse_catalog, parse_cookie)
 from .vault import ENV_NAME, MIN_SECRET_LENGTH, Vault, VaultError, generate_secret
 
 BASE_PLUGIN_ID = "Oyunfor" + "GiftCard"
@@ -50,16 +56,13 @@ DEFAULT_PRODUCT_URL = BASE_URL + CATEGORY_PATH
 # 快速模式：点击之间「像人一样」的随机停顿缩短到这个比例
 FAST_PAUSE_SCALE = 0.3
 # 机器人里「选面额」按钮（Oyunfor App Store 分类页上的固定面额；其他 100~2000 的整数用命令买自定义面额卡）
-MENU_AMOUNTS = tuple(sorted(RECORDED_PRODUCT_IDS))
+MENU_AMOUNTS = (100, 250, 500, 1000, 1250, 1500, 1750, 2000)
 # 确认购买的按钮多久后失效（秒），避免点到很久以前的旧按钮
 BUY_BUTTON_TTL = 600
 # 快速下单：点了面额后提前准备好的浏览器最多等多久（秒），等不到「购买」就关掉
 WARM_TTL = 180
-# 「开始准备」消息和查车并行，结果通知前最多等这段时间，避免消息顺序颠倒。
-START_NOTICE_JOIN_TIMEOUT = 5.0
-# 按 MoviePilot 时区独立刷新商品编号，不依赖 Cookie 检查周期。
-CATALOG_REFRESH_HOUR, CATALOG_REFRESH_MINUTE = 5, 0
-CATALOG_RETRY_JOB = "oyunfor_catalog_retry"
+# 每天几点刷新一次各面额的商品编号（顺便刷新登录状态 / Cloudflare 验证）；设置了「检查 Cookie」时改在检查时一起刷新
+CATALOG_REFRESH_HOUR, CATALOG_REFRESH_MINUTE = 4, 10
 # 定时检查 Cookie（保活）：默认 cron（每天 09:00）；碰上正在买东西时隔多久再试；没能确认（网站打不开等）时隔多久再试；
 # 每次最多试几次
 DEFAULT_KEEPALIVE_CRON = "0 9 * * *"
@@ -87,13 +90,13 @@ STATUS_TEXT = {
     "busy": "忙",
 }
 STATUS_COLOR = {
-    "checkout_ready": "info", "success": "success", "paid_no_code": "warning", "dry_run": "info", "unknown": "warning",
+    "success": "success", "paid_no_code": "warning", "checkout_ready": "info", "dry_run": "info", "unknown": "warning",
     "cancelled": "default", "timeout": "default", "partial": "warning",
 }
 # 计入每日次数的状态（可能已经扣款）
 SPENT_STATUSES = ("success", "paid_no_code", "partial", "unknown")
-# 旧付款方式只用于展示历史记录，任何配置都不能启用自动付款。
-PAY_MODE_SHORT = {"manual": "手动", "balance": "余额", "card": "银行卡", "binance": "币安"}
+PAY_MODES = ("balance", "binance", "card")
+PAY_MODE_SHORT = {"balance": "余额", "card": "银行卡", "binance": "币安", "manual": "手动"}
 # 敏感字段（只存在保险箱里）
 SECRET_FIELDS = tuple(key for key, _, _ in FIELDS)
 SESSION_FILE = "session.enc"
@@ -115,24 +118,28 @@ class _Job:
         self.screenshot: Optional[Path] = None
         self.cancel = threading.Event()
         self.inbox: "queue.Queue[str]" = queue.Queue()
+        # 币安付款信息与二维码（二维码通过一次性令牌对外提供，给消息渠道取图）
+        self.pay_info: Dict[str, Any] = {}
+        self.qr_path: Optional[Path] = None
+        self.qr_token = secrets.token_hex(16)
         # 是否在等用户直接回复验证码（结束时要释放）
         self.text_input = False
 
 
 class _WarmSession:
     """
-    在一个线程里按序预热和加购。改选时只保留最新选择，浏览器和 Cookie 不跨线程共享。
+    快速下单的预热：用户点了面额后，只读检查登录和余额，必要时启动浏览器。
+    浏览器只能在启动它的线程里用，所以这个线程自己等「购买」请求，等到了就在这里接着买，等不到就关掉。
     """
 
-    def __init__(self, job: "_Job", preview: Optional[PurchaseRequest] = None, token: str = ""):
+    def __init__(self, job: "_Job", estimated_total: Optional[float] = None):
         self.job = job
-        self.preview = preview
-        self.token = token
-        self.request: Optional[PurchaseRequest] = None
+        self.estimated_total = estimated_total
+        self.inbox: "queue.Queue[PurchaseRequest]" = queue.Queue()
         self.lock = threading.Lock()
         self.state = "starting"   # starting / used / closed
         self.fallback_claimed = False
-        self.changed = threading.Event()
+        self.cancel = threading.Event()
         self.done = threading.Event()
 
     def close(self) -> bool:
@@ -141,8 +148,19 @@ class _WarmSession:
             if self.state != "starting":
                 return False
             self.state = "closed"
-            self.changed.set()
+            self.cancel.set()
             return True
+
+
+class _KnownCodes:
+    """已买过的兑换码：只保存不可逆指纹，用 `in` 判断"""
+
+    def __init__(self, vault: Vault, fingerprints: Iterable[str]):
+        self.vault = vault
+        self.fingerprints = set(fingerprints or [])
+
+    def __contains__(self, code: object) -> bool:
+        return isinstance(code, str) and self.vault.fingerprint(code) in self.fingerprints
 
 
 class _PluginInteraction(Interaction):
@@ -153,8 +171,6 @@ class _PluginInteraction(Interaction):
         self.job = job
 
     def verification_needed(self, kind: str, detail: str, attempt: int, screenshot: Optional[Path]) -> None:
-        if kind != "login":
-            raise RuntimeError("插件只处理 Oyunfor 登录验证")
         self.job.waiting = kind
         self.job.screenshot = screenshot or self.job.screenshot
         self.plugin.notify_verification(self.job, kind, detail)
@@ -163,6 +179,16 @@ class _PluginInteraction(Interaction):
         self.plugin.send(self.job.reply, "【Oyunfor 验证】", text, force=True)
         # 还在等验证码（比如上一个不对）：让用户下一条普通消息继续当验证码
         self.plugin.await_text_input(self.job)
+
+    def payment_needed(self, info: Dict[str, Any], qr: Optional[Path], screenshot: Optional[Path]) -> None:
+        self.job.waiting = "binance"
+        self.job.pay_info = {k: info.get(k) for k in ("links", "amount", "currency", "countdown", "url")}
+        self.job.qr_path = qr or self.job.qr_path
+        self.job.screenshot = qr or screenshot or self.job.screenshot
+        self.plugin.notify_payment(self.job)
+
+    def payment_feedback(self, text: str) -> None:
+        self.plugin.send(self.job.reply, "【Oyunfor 币安付款】", text, force=True)
 
     def interaction_done(self) -> None:
         self.job.waiting = ""
@@ -185,11 +211,11 @@ class OyunforGiftCard(_PluginBase):
     # 插件名称
     plugin_name = "Oyunfor 礼品卡购买"
     # 插件描述
-    plugin_desc = "按面额核对 Oyunfor 土耳其区 App Store 礼品卡，准备购物车并核对总价。付款和 3DS 验证由本人在官网完成。"
+    plugin_desc = "自动购买 Oyunfor 土耳其区 App Store 礼品卡。余额优先，支持银行卡和币安补差额。确认前只读预热，自动核对购物车并取码，支持查询进度。"
     # 插件图标
     plugin_icon = "oyunforgiftcard.png"
     # 插件版本
-    plugin_version = "2.3.2"
+    plugin_version = "2.4.0"
     # 插件作者
     plugin_author = "dagenduizhanga"
     # 作者主页
@@ -207,7 +233,7 @@ class OyunforGiftCard(_PluginBase):
     _pause_scale = 1.0
     _fast_mode = True
     _quick_mode = True
-    # 直连：商品和购物车直接发 HTTP 请求（关掉则全程在浏览器里发同样的请求）
+    # 直连：购物车 / 余额下单直接发 HTTP 请求（关掉则全程在浏览器里发同样的请求）
     _direct = True
     _warm: Optional[_WarmSession] = None
 
@@ -219,6 +245,8 @@ class OyunforGiftCard(_PluginBase):
     _amount = "250"
     _product_url = ""
     _quantity = 1
+    _pay_mode = "balance"
+    _pay_timeout = 15
     _max_total = 2000.0
     _daily_limit = 3
     _verify_timeout = 300
@@ -228,7 +256,8 @@ class OyunforGiftCard(_PluginBase):
     _proxy_url = ""
     _headless = False
     _nav_timeout = 60
-    _clear_cart = False
+    _clear_cart = True
+    _show_code = True
     _selectors = ""
     _keep_runs = 10
     _history_days = 180
@@ -267,6 +296,8 @@ class OyunforGiftCard(_PluginBase):
         self._amount = str(config.get("amount") or "").strip()
         self._product_url = (config.get("product_url") or "").strip()
         self._quantity = self._int(config.get("quantity"), 1, 1, 10)
+        self._pay_mode = config.get("pay_mode") if config.get("pay_mode") in PAY_MODES else "balance"
+        self._pay_timeout = self._int(config.get("pay_timeout"), 15, 3, 60)
         self._max_total = self._float(config.get("max_total"), 2000.0, 0, 1000000)
         self._daily_limit = self._int(config.get("daily_limit"), 3, 0, 100)
         self._verify_timeout = self._int(config.get("verify_timeout"), 300, 60, 900)
@@ -276,10 +307,11 @@ class OyunforGiftCard(_PluginBase):
         self._proxy_url = (config.get("proxy_url") or "").strip()
         self._headless = bool(config.get("headless"))
         self._nav_timeout = self._int(config.get("nav_timeout"), 60, 20, 300)
-        self._clear_cart = bool(config.get("clear_cart", False))
+        self._clear_cart = bool(config.get("clear_cart", True))
         self._fast_mode = bool(config.get("fast_mode", True))
         self._quick_mode = bool(config.get("quick_mode", True))
         self._direct = bool(config.get("direct", True))
+        self._show_code = bool(config.get("show_code", True))
         self._selectors = config.get("selectors") or ""
         self._keep_runs = self._int(config.get("keep_runs"), 10, 1, 100)
         self._history_days = self._int(config.get("history_days"), 180, 7, 3650)
@@ -301,8 +333,8 @@ class OyunforGiftCard(_PluginBase):
                 ok, message = self.start_purchase(trigger="立即演练", force_dry=True)
                 logger.info(f"Oyunfor：立即演练一次 - {message}")
             else:
-                message = "立即执行仅支持演练。请从消息渠道选择面额并确认加购。"
-                self.send(None, "【Oyunfor 未执行加购】", message, force=True)
+                message = "真实模式不会由「立即购买一次」自动下单，请从消息渠道选择面额并点击确认购买"
+                self.send(None, "【Oyunfor 真实购买未执行】", message, force=True)
                 logger.info(f"Oyunfor：{message}")
         if need_save:
             self.__save_config()
@@ -328,12 +360,13 @@ class OyunforGiftCard(_PluginBase):
         return {
             "enabled": self._enabled, "notify": self._notify, "onlyonce": False, "dry_run": self._dry_run,
             "amount": self._amount, "product_url": self._product_url, "quantity": self._quantity,
-            "max_total": self._max_total,
+            "pay_mode": self._pay_mode, "pay_timeout": self._pay_timeout, "max_total": self._max_total,
             "daily_limit": self._daily_limit, "verify_timeout": self._verify_timeout, "cron": self._cron,
             "keepalive_cron": self._keepalive_cron,
             "use_proxy": self._use_proxy, "proxy_url": self._proxy_url, "headless": self._headless,
             "nav_timeout": self._nav_timeout, "clear_cart": self._clear_cart, "fast_mode": self._fast_mode,
             "quick_mode": self._quick_mode, "direct": self._direct,
+            "show_code": self._show_code,
             "selectors": self._selectors, "keep_runs": self._keep_runs, "history_days": self._history_days,
         }
 
@@ -369,24 +402,20 @@ class OyunforGiftCard(_PluginBase):
         return meta if isinstance(meta, dict) else {}
 
     def read_secrets(self) -> Dict[str, str]:
-        """任务只接收登录凭据，旧版加密卡信息留在原保险箱中。"""
-        saved = self._vault_contents()
-        return {key: saved[key] for key in ("username", "password", "cookie") if key in saved}
-
-    def _vault_contents(self) -> Dict[str, str]:
+        """解密敏感信息（只在任务开始时调用，用完即丢）"""
         blob = self.get_data("vault")
         if not blob:
             return {}
         data = self._vault.decrypt(blob, purpose="secrets")
         return data if isinstance(data, dict) else {}
 
-    def store_secrets(self, updates: Dict[str, Optional[str]], *, basket: str = "") -> Dict[str, str]:
+    def store_secrets(self, updates: Dict[str, Optional[str]]) -> Dict[str, str]:
         """合并保存敏感信息（值为 None 表示删除），返回打码后的状态"""
         if not self._vault.ready:
             raise VaultError(self._vault.status_text())
         meta = self._secret_meta()
         try:
-            current = self._vault_contents()
+            current = self.read_secrets()
         except VaultError:
             # 口令换过：旧数据解不开，只能整体覆盖，旧的「已保存」提示也一并作废
             current, meta = {}, {}
@@ -406,18 +435,7 @@ class OyunforGiftCard(_PluginBase):
             self._confirmations = {}
         if {"cookie", "username"} & set(updates):
             # 换了账号 / Cookie：旧的浏览器登录状态作废
-            path = self.get_data_path() / SESSION_FILE
-            path.unlink(missing_ok=True)
-            if basket and updates.get("cookie"):
-                # InBasket 只跟随本次会话。网站清除它后，不能再从长期登录凭据中恢复旧购物车。
-                host = urlparse(self._base_url).hostname or ""
-                plain = parse_cookie(updates["cookie"])
-                plain["InBasket"] = basket
-                cookies = [{"name": name, "value": value, "domain": cookie_domain_for(name, host),
-                            "path": "/", "secure": True, "httpOnly": False, "sameSite": "Lax", "expires": -1}
-                           for name, value in plain.items()]
-                state = {"state": {"cookies": cookies, "origins": []}, "ua": ""}
-                self._vault.write_file(path, json.dumps(state).encode("utf-8"), purpose="session")
+            (self.get_data_path() / SESSION_FILE).unlink(missing_ok=True)
         return {key: value.get("hint", "") for key, value in meta.items()}
 
     def _migrate(self, config: dict) -> bool:
@@ -625,12 +643,37 @@ class OyunforGiftCard(_PluginBase):
         how = "直接把验证码发给我就行（例如 123456），不用加命令" if plain else f"回复：{self._cmd('code')} 123456"
         cancel = {"text": "❌ 取消购买", "callback_data": f"[PLUGIN]{plugin_id}|cancel"}
         resend = {"text": "🔁 重新发送验证码", "callback_data": f"[PLUGIN]{plugin_id}|resend"}
-        title = "【Oyunfor 登录验证】需要验证码"
-        lines = ["请只提交 Oyunfor 的登录验证码，不要发送银行或 3DS 验证码。",
-                 f"收到登录码后{how}", f"{minutes} 分钟内有效，可随时取消。"]
+        if kind == "login":
+            title = "【Oyunfor 登录验证】需要验证码"
+            lines = ["Cookie 失效了，插件正在用账号密码登录，Oyunfor 发了一个验证码（通常在你的邮箱里）。",
+                     f"👉 收到后{how}"]
+            buttons = [[resend, cancel]]
+        elif kind == "gateway":
+            title = "【Oyunfor 支付页验证】需要验证码（还没付款）"
+            lines = ["PayTR 要先验证一下才显示你保存的银行卡，这一步还没有付款。",
+                     "验证码一般发到你第一次保存卡时填的手机号。",
+                     f"👉 收到后{how}",
+                     "没收到就点「重新发送验证码」。"]
+            buttons = [[resend, cancel]]
+        elif kind == "app":
+            title = "【Oyunfor 付款验证】请在银行 App 确认"
+            lines = ["银行需要你在手机银行 App 里点击确认这笔交易。",
+                     "确认后页面通常会自动继续；如果页面没有自动跳转，可点击下方「✅ 已在 App 确认」。",
+                     f"如果页面改成了输入验证码，也可以{how}。"]
+            buttons = [[{"text": "✅ 已在 App 确认", "callback_data": f"[PLUGIN]{plugin_id}|approved"}],
+                       [resend, cancel]]
+        else:
+            title = "【Oyunfor 付款验证】需要输入验证码"
+            lines = ["银行会把验证码发到你的手机（短信 / App 里显示）。",
+                     f"👉 收到后{how}",
+                     "如果银行只要你在 App 里点确认，确认后页面会自动继续，不用回复。"]
+            buttons = [[{"text": "✅ 已在 App 确认", "callback_data": f"[PLUGIN]{plugin_id}|approved"}],
+                       [resend, cancel]]
+        lines.append(f"不想买了：点「取消购买」{'或回复「取消」' if plain else ''}；⏳ {minutes} 分钟内有效")
+        detail = mask_card_text(detail)
         if detail:
-            lines.append(mask_card_text(detail)[:120])
-        self.send(job.reply, title, "\n".join(lines), buttons=[[resend, cancel]], force=True, save_history=False)
+            lines.append(f"📄 页面：{detail[:260 if kind == 'gateway' else 120]}")
+        self.send(job.reply, title, "\n".join(lines), buttons=buttons, force=True, save_history=False)
 
     # ------------------------------------------------------------------ 直接回复验证码（不用命令）
     @staticmethod
@@ -681,10 +724,10 @@ class OyunforGiftCard(_PluginBase):
         job = self._job
         value = (text or "").strip()
         if value in ("取消", "退出", "cancel", "q", "quit", "exit"):
-            ok, message = self.cancel_job(reply)
+            ok, message = self.cancel_job()
             self.send(reply, "【Oyunfor】", message, force=True, save_history=False)
             return
-        if not job or job.waiting != "login":
+        if not job or not job.waiting or job.waiting == "binance":
             self.send(reply, "【Oyunfor】", "现在没有在等验证码", force=True, save_history=False)
             return
         ok, message = self.submit_code(value)
@@ -692,6 +735,40 @@ class OyunforGiftCard(_PluginBase):
             # 格式不对：提示一下，继续等下一条
             self.send(reply, "【Oyunfor 验证】", f"{message}，请直接发验证码数字", force=True, save_history=False)
             self.await_text_input(job)
+
+    def qr_image_url(self, job: _Job) -> Optional[str]:
+        """给消息渠道取二维码图片用的地址（MoviePilot 自己去取，再以图片发给 Telegram 等渠道）"""
+        if not job.qr_path:
+            return None
+        port = getattr(settings, "PORT", 3001) or 3001
+        return f"http://127.0.0.1:{port}/api/v1/plugin/{self.__class__.__name__}/qr?token={job.qr_token}"
+
+    def notify_payment(self, job: _Job):
+        info = job.pay_info or {}
+        plugin_id = self.__class__.__name__
+        lines: List[str] = []
+        if info.get("amount"):
+            lines.append(f"💰 应付：{info['amount']} {info.get('currency') or ''}".rstrip())
+        if info.get("countdown"):
+            lines.append(f"⏳ 页面倒计时：{info['countdown']}")
+        links = [link for link in info.get("links") or [] if link.startswith("http")]
+        if links:
+            lines.append(f"🔗 付款链接（手机上点开会跳到币安 App）：{links[0]}")
+        if job.qr_path:
+            lines.append("📷 或者在币安 App 里用「扫一扫」扫这张二维码（也可以长按保存，从相册识别）")
+        if not links and not job.qr_path:
+            lines.append("⚠️ 没抓到二维码和付款链接，请打开插件详情页看截图")
+        lines.append(f"✅ 付好后不用回复，插件会自动取码；几分钟没动静就点「我已付款」或发 {self._cmd('paid')}")
+        lines.append(f"❌ 不买了：{self._cmd('cancel')}（不付款的话，付款单到期会自动关闭）")
+        lines.append(f"⏱ 最多等 {self._pay_timeout} 分钟")
+        buttons = [[
+            {"text": "✅ 我已付款", "callback_data": f"[PLUGIN]{plugin_id}|paid"},
+            {"text": "❌ 取消购买", "callback_data": f"[PLUGIN]{plugin_id}|cancel"},
+        ]]
+        if links:
+            buttons.insert(0, [{"text": "🔗 打开币安付款", "url": links[0]}])
+        self.send(job.reply, "【Oyunfor 请用币安付款】", "\n".join(lines), buttons=buttons,
+                  image=self.qr_image_url(job), force=True, save_history=False)
 
     # ------------------------------------------------------------------ 任务控制
     def busy(self) -> bool:
@@ -718,44 +795,34 @@ class OyunforGiftCard(_PluginBase):
         return None
 
     def submit_code(self, raw: str) -> Tuple[bool, str]:
-        """仅在 Oyunfor 登录过程中接收登录码，拒绝旧付款确认按钮。"""
+        """接收用户的验证码 / 确认"""
         job = self._job
-        if not job or job.waiting != "login":
-            return False, "当前未等待 Oyunfor 登录验证码。请在官网完成付款和 3DS 验证。"
+        if not job:
+            return False, "当前没有进行中的任务"
         value = (raw or "").strip()
+        if value.lower() in ("", "ok", "done", "yes", "approved", "已确认", "确认"):
+            job.inbox.put("ok")
+            if job.waiting == "binance":
+                return True, "好的，正在去订单页确认付款，查到兑换码后马上推送给你"
+            return True, "好的，继续等待页面跳转"
         digits = self._extract_verification_code(value)
         if not digits:
             return False, "验证码格式不对（应为 3~12 位数字或字母）"
         job.inbox.put(digits)
-        return True, "登录验证码已提交"
+        return True, "验证码已提交" if job.waiting else "验证码已收下，出现验证页后会自动填入"
 
-    def cancel_job(self, reply: Optional[dict] = None) -> Tuple[bool, str]:
+    def cancel_job(self) -> Tuple[bool, str]:
         job = self._job
         if not job:
-            with self._confirm_lock:
-                if reply is None:
-                    cancelled = bool(self._confirmations)
-                    self._confirmations = {}
-                else:
-                    cancelled = bool(self._confirmations.pop(self._actor(reply), None))
             warm = self._warm
             if warm and warm.close():
+                with self._confirm_lock:
+                    self._confirmations.clear()
                 return True, "已关闭预热，未修改购物车"
-            if cancelled:
-                return True, "已取消本次确认，未修改购物车"
             return False, "当前没有进行中的任务"
         job.cancel.set()
         job.inbox.put("cancel")
-        return True, "已发出取消指令。若加购请求已发出，请核对官网购物车。"
-
-    def today_checkout_count(self, history: Optional[List[dict]] = None) -> int:
-        """保留每日上限，按准备完成的次数计，未付款的购物车不算消费。"""
-        today = self._now().strftime("%Y-%m-%d")
-        history = self._history() if history is None else history
-        return self.today_spent_count(history) + sum(
-            1 for item in history if str(item.get("date", "")).startswith(today)
-            and item.get("code") == "checkout_ready" and not item.get("dry_run")
-        )
+        return True, "已发出取消指令。已提交的订单或付款无法撤回，请留意最终结果"
 
     def today_spent_count(self, history: Optional[List[dict]] = None) -> int:
         today = self._now().strftime("%Y-%m-%d")
@@ -839,8 +906,7 @@ class OyunforGiftCard(_PluginBase):
             return False
 
     def start_purchase(self, amount: Optional[int] = None, product_url: str = "", quantity: int = 0,
-                       reply: Optional[dict] = None, trigger: str = "手动", force_dry: bool = False,
-                       confirmation: str = "") -> Tuple[bool, str]:
+                       reply: Optional[dict] = None, trigger: str = "手动", force_dry: bool = False) -> Tuple[bool, str]:
         if self._lock is None:
             self._lock = threading.Lock()
         if not self._vault or not self._vault.ready:
@@ -875,31 +941,12 @@ class OyunforGiftCard(_PluginBase):
                 return False, "商品链接格式不正确"
         if product_url and product_url.rstrip("/") == DEFAULT_PRODUCT_URL:
             product_url = ""
-        if amount is None and product_url:
-            path = urlparse(product_url).path.rstrip("/")
-            matches = [face for face, detail in FIXED_PRODUCT_PATHS.items() if path == detail]
-            if len(matches) == 1:
-                amount = matches[0]
-        if amount not in MENU_AMOUNTS:
-            return False, "只支持固定面额：100、250、500、1000、1250、1500、1750 或 2000 TL"
-        if product_url:
-            requested_path = urlparse(product_url).path.rstrip("/")
-            allowed_paths = {CATEGORY_PATH, *FIXED_PRODUCT_PATHS.values()}
-            if requested_path not in allowed_paths:
-                return False, "只允许使用 Oyunfor App Store 固定面额详情页或分类页"
-            expected_path = FIXED_PRODUCT_PATHS.get(amount)
-            if requested_path != CATEGORY_PATH and requested_path != expected_path:
-                return False, f"{amount} TL 的商品链接与固定面额不一致"
-        if not product_url or urlparse(product_url).path.rstrip("/") == CATEGORY_PATH:
-            product_url = self._fixed_product_url(amount)
         warm = self._warm
         if warm is not None:
-            warm.lock.acquire()
+            if not warm.lock.acquire(blocking=False):
+                return False, "已有任务在进行中，请稍后再试"
             if warm.state == "starting":
-                if (self._actor(reply) != self._actor(warm.job.reply) or not confirmation
-                        or not secrets.compare_digest(warm.token, confirmation)):
-                    warm.lock.release()
-                    return False, "当前有其他选择正在预热，请重新选择面额并确认"
+                pass
             elif warm.state == "closed" and not warm.fallback_claimed:
                 warm.fallback_claimed = True
                 warm.lock.release()
@@ -911,7 +958,7 @@ class OyunforGiftCard(_PluginBase):
         if warm is None:
             if not self._lock.acquire(blocking=False):
                 return False, "已有任务在进行中，请稍后再试"
-        # 预热线程已持有任务锁，交接期间只需要锁住请求。
+        # 预热线程已经持有任务锁，此时只需锁住交接。保留名额后再读一次最新历史和去重记录。
         guard = warm.lock if warm is not None else self._lock
         handed_off = False
         try:
@@ -919,15 +966,14 @@ class OyunforGiftCard(_PluginBase):
                 return False, "已有任务在进行中，请稍后再试"
             if warm is not None and warm.state != "starting":
                 return False, "已有任务在进行中，请稍后再试"
-            if not dry_run and self._daily_limit and self.today_checkout_count() >= self._daily_limit:
-                return False, f"今天已达到准备结算上限 {self._daily_limit} 次，请先查看官网购物车"
-            # 每次读取候选编号，只有本次选择刚核验过的商品可以省去重复读取。
-            want = amount or config_amount
-            quick_item = self._quick_item(want) if want else None
+            if not dry_run and self._daily_limit and self.today_spent_count() >= self._daily_limit:
+                return False, f"今天已达到每日上限 {self._daily_limit} 次（含待核实订单）"
+            quick_item = self._quick_item(amount) if self._quick_mode and amount and not product_url else None
             request = PurchaseRequest(amount=amount, product_url=product_url, quantity=quantity or self._quantity,
-                                      pay_mode="manual", dry_run=dry_run, max_total=self._max_total,
-                                      verify_timeout=self._verify_timeout, pick_amount=config_amount,
-                                      quick_item=quick_item)
+                                      pay_mode=self._pay_mode, dry_run=dry_run, max_total=self._max_total,
+                                      verify_timeout=self._verify_timeout, pay_timeout=self._pay_timeout * 60,
+                                      pick_amount=config_amount, quick_item=quick_item,
+                                      known_codes=_KnownCodes(self._vault, self.get_data("known_fp") or []))
             message = self._start_message(amount, product_url, request, dry_run)
             if warm is not None:
                 # 先发布任务再唤醒线程，避免快速完成后留下一个永远忙碌的任务。
@@ -936,8 +982,7 @@ class OyunforGiftCard(_PluginBase):
                 warm.job.trigger = trigger
                 warm.job.started = time.monotonic()
                 self._job = warm.job
-                warm.request = request
-                warm.changed.set()
+                warm.inbox.put(request)
             else:
                 job = _Job("purchase", trigger, reply)
                 self._job = job
@@ -947,59 +992,39 @@ class OyunforGiftCard(_PluginBase):
             return True, message
         except Exception as err:
             logger.error(f"Oyunfor：准备购买失败（{type(err).__name__}）")
-            return False, "读取购买设置或历史记录失败，未开始准备购物车"
+            return False, "读取购买设置或历史记录失败，未开始购买"
         finally:
             if not handed_off:
                 guard.release()
 
     def _start_message(self, amount: Optional[int], product_url: str, request: PurchaseRequest,
                        dry_run: bool) -> str:
-        detail_urls = {self._fixed_product_url(face).rstrip("/") for face in MENU_AMOUNTS}
-        shown_url = "" if product_url.rstrip("/") in {DEFAULT_PRODUCT_URL.rstrip("/"), *detail_urls} else product_url
+        shown_url = "" if product_url.rstrip("/") == DEFAULT_PRODUCT_URL else product_url
         target = (f"{amount} TL（{shown_url}）" if amount and shown_url else shown_url or f"{amount} TL")
-        what = "演练" if dry_run else "准备结算"
-        return f"开始{what}：{target} × {request.quantity}（手动付款）"
+        what = "演练" if dry_run else "购买"
+        return f"开始{what}：{target} × {request.quantity}（{PAY_MODE_SHORT[self._pay_mode]}）"
 
-    # ------------------------------------------------------------------ 商品候选与预热
-    def _recorded_items(self) -> List[Dict[str, Any]]:
-        cache = self.get_data("catalog")
-        items = cache.get("items") if isinstance(cache, dict) else None
-        return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+    # ------------------------------------------------------------------ 快速下单：商品编号与预热
+    def _catalog_table(self) -> Dict[int, Dict[str, Any]]:
+        """保存好的各面额商品编号：{面额: {"id", "type", "price", "title"}}"""
+        return parse_catalog((self.get_data("catalog") or {}).get("items") or [])
 
     def _quick_item(self, amount: int) -> Optional[Dict[str, Any]]:
-        """已记录的固定商品优先。缓存缺失时才用初始编号，不能用区间卡代替固定卡。"""
-        try:
-            items = self._recorded_items()
-            return parse_catalog(items).get(amount) or recorded_item(amount) or find_custom_item(items, amount)
-        except (AttributeError, TypeError, ValueError):
-            logger.warning("Oyunfor：无法读取商品缓存，将核对实时商品页")
-            return recorded_item(amount)
-
-    def _fixed_product_url(self, amount: Optional[int]) -> str:
-        path = FIXED_PRODUCT_PATHS.get(amount) if amount is not None else None
-        return f"{self._base_url.rstrip('/')}{path}" if path else ""
+        """固定面额优先，自定义卡的金额按本次请求重新计算。"""
+        items = (self.get_data("catalog") or {}).get("items") or []
+        return parse_catalog(items).get(amount) or find_custom_item(items, amount)
 
     def _save_catalog(self, items: List[Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
         table = parse_catalog(items)
-        # 单商品页、售罄或同面额多个编号不能抹掉其他已记录的线索。
-        # 如果 ID 已被重新分配给另一面额，不能同时保留它的旧映射。
-        old = self._recorded_items()
-        assigned = {item["id"] for item in table.values()}
-        merged = {face: item for face, item in parse_catalog(old).items() if item["id"] not in assigned}
-        merged.update(table)
-        ranges = [item for item in items if apple_card_range(str(item.get("name") or ""))]
-        if table or ranges:
-            keep = list(merged.values()) + (ranges or [
-                item for item in old if apple_card_range(str(item.get("name") or ""))
-                and str(item.get("id")) not in assigned
-            ])
+        ids = {v["id"] for v in table.values()}
+        keep = [item for item in items if str(item.get("id")) in ids
+                or RANGE_NAME_RE.search(str(item.get("name") or item.get("title") or ""))]
+        if keep:
             self.save_data("catalog", {"time": self._now_str(), "items": keep})
         return table
 
-    def refresh_catalog(self, attempt: int = 1):
-        """每天只读分类页。与其他任务冲突时稍后再执行，不占用进行中的购买会话。"""
-        if not self._enabled or not self._quick_mode:
-            return
+    def refresh_catalog(self):
+        """每天凌晨：打开一次礼品卡分类页，刷新各面额的商品编号，顺便刷新登录状态 / Cloudflare 验证"""
         if self._lock is None:
             self._lock = threading.Lock()
         if not self._vault or not self._vault.ready:
@@ -1008,18 +1033,7 @@ class OyunforGiftCard(_PluginBase):
         if "cookie" not in meta and not ("username" in meta and "password" in meta):
             return
         if not self._lock.acquire(blocking=False):
-            if attempt >= KEEPALIVE_MAX_TRIES:
-                logger.info("Oyunfor：仍在执行其他任务，保留已有商品编号")
-                return
-            try:
-                add_plugin_once_job(
-                    self.__class__.__name__, CATALOG_RETRY_JOB, self.refresh_catalog,
-                    "Oyunfor 延后刷新商品编号", delay_seconds=KEEPALIVE_BUSY_DELAY,
-                    func_kwargs={"attempt": attempt + 1},
-                )
-                logger.info("Oyunfor：正在执行其他任务，稍后刷新商品编号")
-            except Exception as err:  # noqa
-                logger.warning(f"Oyunfor：安排商品编号刷新失败 - {type(err).__name__}")
+            logger.info("Oyunfor：正在执行其他任务，跳过这次商品编号刷新")
             return
         self._start_worker(self._catalog_worker, name="oyunfor-catalog")
 
@@ -1043,17 +1057,9 @@ class OyunforGiftCard(_PluginBase):
             if session:
                 session.close()
 
-    def start_warmup(self, reply: Optional[dict], preview: PurchaseRequest, token: str):
-        """仅预读当前确认按钮对应的面额。改选也由原线程处理，不并发读写会话。"""
-        if not self._quick_mode or not token or self._job is not None:
-            return
-        warm = self._warm
-        if warm is not None:
-            with warm.lock:
-                if warm.state == "starting" and self._actor(warm.job.reply) == self._actor(reply):
-                    warm.preview = preview
-                    warm.token = token
-                    warm.changed.set()
+    def start_warmup(self, reply: Optional[dict], estimated: Optional[float] = None):
+        """机器人里点了面额，提前连上站点，等待用户确认后再改购物车。"""
+        if not self._quick_mode or self._warm is not None or self._job is not None:
             return
         if not self._vault or not self._vault.ready:
             return
@@ -1064,7 +1070,7 @@ class OyunforGiftCard(_PluginBase):
             self._lock = threading.Lock()
         if not self._lock.acquire(blocking=False):
             return
-        warm = _WarmSession(_Job("purchase", "按钮", reply), preview, token)
+        warm = _WarmSession(_Job("purchase", "按钮", reply), estimated)
         self._warm = warm
         self._start_worker(self._warm_worker, warm, name=f"oyunfor-warm-{warm.job.id}", on_release=warm.done.set)
 
@@ -1072,43 +1078,40 @@ class OyunforGiftCard(_PluginBase):
         warm = self._warm
         if warm is not None:
             warm.close()
+            try:
+                warm.inbox.put_nowait(None)
+            except Exception:  # noqa
+                pass
 
     def _warm_worker(self, warm: _WarmSession):
         job = warm.job
         recorder = self._make_recorder(job)
         creds: Dict[str, str] = {}
         session: Optional[Session] = None
+        prepared = None
         try:
+            recorder.note("快速下单：提前连上 Oyunfor，只读检查登录和余额")
             creds = self.read_secrets()
             session = self._new_session(recorder, creds)
-        except Exception as err:
-            recorder.note(f"预热连接失败，确认后重新连接（{type(err).__name__}）")
-        prepared = preview = None
+            if not warm.cancel.is_set():
+                prepared = prepare(session, open_browser=self._pay_mode != "balance", estimated_total=warm.estimated_total)
+        except Exception as err:  # noqa
+            recorder.note(f"预热没成功（不影响购买，购买时会重新连接）：{type(err).__name__}: {self._redact_proxy_creds(err)[:120]}")
+            prepared = None
+        request = None
         deadline = time.monotonic() + WARM_TTL
-        while True:
-            with warm.lock:
-                if warm.state != "starting":
-                    request = warm.request
-                    # 预读期间改选并立即确认时，旧面额的结果不能交给新请求。
-                    if warm.preview is not preview:
-                        prepared = None
-                    break
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    warm.state = "closed"
-                    request = None
-                    break
-                selection = warm.preview
-                warm.changed.clear()
-            if session is not None and selection is not preview:
-                preview = selection
-                try:
-                    prepared = prepare(session, request=preview)
-                except Exception as err:
-                    prepared = None
-                    recorder.note(f"预热没成功，确认后重新核对（{type(err).__name__}）")
+        while request is None and time.monotonic() < deadline and not warm.cancel.is_set():
+            try:
+                request = warm.inbox.get(timeout=0.5)
+            except queue.Empty:
                 continue
-            warm.changed.wait(timeout=left)
+        if request is None:
+            with warm.lock:
+                if warm.state == "used":
+                    # 正好在关的时候点了「购买」（请求在锁里放进来的）：用上
+                    request = warm.inbox.get_nowait()
+                else:
+                    warm.state = "closed"
         if request is None:
             if session:
                 session.close()
@@ -1131,11 +1134,12 @@ class OyunforGiftCard(_PluginBase):
             if self._has_target(job.reply) and self._actor(job.reply) != self._actor(reply):
                 return False, "已有任务在进行中，请稍后再试"
             elapsed = int(time.monotonic() - job.started)
-            stage = "等待登录验证码" if job.waiting == "login" else job.stage
+            stage = {"binance": "等你用币安付款", "login": "等待登录验证码", "otp": "等待银行卡验证"}.get(
+                job.waiting, job.stage)
             return True, f"任务进行中（{elapsed} 秒）\n{stage}"
         warm = self._warm
         if warm is not None and warm.state == "starting":
-            return True, "正在为你预热，等待确认加购。购物车尚未修改"
+            return True, "正在为你预热，等待确认购买。购物车尚未修改"
         if not self._lock.acquire(blocking=False):
             return False, "已有任务在进行中，请稍后再试"
         job = _Job("check", "手动", reply)
@@ -1154,9 +1158,9 @@ class OyunforGiftCard(_PluginBase):
                 parts.append(f"本地缓存：{state}{bal_str}{when}")
             history = self._history()
             if self._daily_limit:
-                parts.append(f"今日准备结算次数：{self.today_checkout_count(history)}/{self._daily_limit}")
+                parts.append(f"今日已下单（含待核实）：{self.today_spent_count(history)}/{self._daily_limit}")
             else:
-                parts.append(f"今日准备结算次数：{self.today_checkout_count(history)} 次")
+                parts.append(f"今日已下单（含待核实）：{self.today_spent_count(history)} 次")
         except Exception:  # noqa
             pass
         return True, "\n".join(parts)
@@ -1198,9 +1202,9 @@ class OyunforGiftCard(_PluginBase):
         if state:
             cookies = [c for c in state.get("cookies") or [] if site in str(c.get("domain") or "")]
         else:
-            # 首次连接也要看到原购物车。是否移除旧行只能在核对实时商品与购物车后决定。
             cookies = [{"name": name, "value": value, "domain": cookie_domain_for(name, host), "path": "/"}
-                       for name, value in parse_cookie(creds.get("cookie")).items()]
+                       for name, value in parse_cookie(creds.get("cookie")).items()
+                       if not (self._clear_cart and name.lower() == "inbasket")]
         if self._overrides is None or self._overrides_raw != self._selectors:
             overrides, _ = load_overrides(self._selectors)
             self._overrides = overrides
@@ -1223,6 +1227,8 @@ class OyunforGiftCard(_PluginBase):
             recorder.note(f"浏览器已启动：{engine}" + ("（沿用上次的登录状态）" if state else ""))
             if not state:
                 plain = parse_cookie(creds.get("cookie"))
+                if self._clear_cart:
+                    plain = {k: v for k, v in plain.items() if k.lower() != "inbasket"}
                 if plain:
                     added = add_cookies(context, plain, self._base_url, log=recorder.note)
                     recorder.note(f"已写入 {added} 个 Cookie")
@@ -1290,33 +1296,25 @@ class OyunforGiftCard(_PluginBase):
         :param handover: 复用预热线程的连接，确认后再准备购物车
         """
         result: Optional[PurchaseResult] = None
-        start_notice_thread: Optional[threading.Thread] = None
         handover = handover or {}
         recorder = handover.get("recorder") or self._make_recorder(job)
         try:
-            what = "演练" if request.dry_run else "准备结算"
+            what = "演练" if request.dry_run else "购买"
             target = (f"{request.amount} TL" if request.amount and (
                 not request.product_url or request.product_url.rstrip("/") == DEFAULT_PRODUCT_URL)
                       else request.product_url or f"{request.amount} TL")
-            recorder.note(f"开始{what}（{job.trigger}）：{target} × {request.quantity}，付款由本人完成")
+            recorder.note(f"开始{what}（{job.trigger}）：{target} × {request.quantity}，付款方式 {request.pay_mode}")
             if self._has_target(job.reply):
                 # 按钮触发：把确认消息原地改成「开始」，只用这一次，之后的验证 / 结果消息照常新发
                 edit = job.reply.pop("edit", None)
                 cancel = [[{"text": "❌ 取消购买", "callback_data": f"[PLUGIN]{self.__class__.__name__}|cancel"}]]
-                notice_reply = dict(job.reply)
-                notice_title = f"【Oyunfor 开始{what}】"
-                notice_text = f"{target} × {request.quantity}"
-                notice_buttons = cancel if edit else None
-                start_notice_thread = threading.Thread(
-                    target=self.send,
-                    args=(notice_reply, notice_title, notice_text),
-                    kwargs={"buttons": notice_buttons, "edit": edit},
-                    daemon=True,
-                    name=f"oyunfor-notice-{job.id}",
-                )
-                start_notice_thread.start()
+                self.send(job.reply, f"【Oyunfor 开始{what}】", f"{target} × {request.quantity}",
+                          buttons=cancel if edit else None, edit=edit)
             # 敏感信息只在这里解密，任务结束即丢弃
             creds = handover.get("creds") or self.read_secrets()
+            request.card = CardInfo(number=creds.get("card_number", ""), holder=creds.get("card_holder", ""),
+                                    expiry=creds.get("card_expiry", ""), cvv=creds.get("card_cvv", ""),
+                                    use_saved=True)
             session: Optional[Session] = handover.get("session")
             try:
                 # Playwright 同步接口不能运行在带事件循环的线程里：这里是独立线程
@@ -1324,16 +1322,22 @@ class OyunforGiftCard(_PluginBase):
                     session = self._new_session(recorder, creds)
                 result = run_purchase(session, request, _PluginInteraction(self, job), login=self._login_of(creds),
                                       clear_cart=self._clear_cart, prepared=handover.get("prepared"))
-                # 更新候选前须先完成本次购物车核验。
-                if session.catalog_seen and result.status in ("checkout_ready", "dry_run"):
+                if not request.product_url and (session.catalog_seen or session.stale_product_id):
                     try:
-                        self._save_catalog(session.catalog_seen)
+                        if session.stale_product_id:
+                            cache = self.get_data("catalog") or {}
+                            cache["items"] = [item for item in cache.get("items", [])
+                                              if str(item.get("id")) != session.stale_product_id]
+                            self.save_data("catalog", cache)
+                        else:
+                            self._save_catalog(session.catalog_seen)
                     except Exception as err:
-                        logger.warning(f"Oyunfor：刷新商品缓存失败，购物车核验结果不受影响（{type(err).__name__}）")
+                        logger.warning(f"Oyunfor：刷新商品缓存失败，订单结果不受影响（{type(err).__name__}）")
                 self._save_state(session, keep=result.status != "login_required")
             finally:
                 creds = {}
                 handover.clear()
+                request.card = CardInfo()
                 if session is not None:
                     session.close()
         except Exception as err:
@@ -1342,10 +1346,6 @@ class OyunforGiftCard(_PluginBase):
                 result = PurchaseResult(status="error", message=f"任务异常（{type(err).__name__}）",
                                         steps=list(recorder.steps))
         finally:
-            if start_notice_thread is not None and start_notice_thread.is_alive():
-                start_notice_thread.join(timeout=START_NOTICE_JOIN_TIMEOUT)
-                if start_notice_thread.is_alive():
-                    logger.warning("Oyunfor：开始消息仍在发送，继续交付结果通知")
             self.release_text_input(job)
             try:
                 self._finish_purchase(job, request, result, recorder)
@@ -1388,7 +1388,7 @@ class OyunforGiftCard(_PluginBase):
             try:
                 history = self._history()
                 if self._daily_limit:
-                    lines.append(f"今日准备结算次数：{self.today_checkout_count(history)}/{self._daily_limit}")
+                    lines.append(f"今日下单次数（含待核实）：{self.today_spent_count(history)}/{self._daily_limit}")
                 latest = next((item for item in reversed(history) if not item.get("dry_run")), None)
                 if latest and latest.get("code") in ("unknown", "partial", "paid_no_code"):
                     lines.append(f"上次购买（{latest.get('date', '')}）{latest.get('status', '')}，请先核对订单")
@@ -1415,7 +1415,7 @@ class OyunforGiftCard(_PluginBase):
             "price": product.price if product else None,
             "quantity": request.quantity,
             "total": result.total,
-            "due": result.due,
+            "charge": result.charge,
             "pay_mode": result.paid_by or request.pay_mode,
             "dry_run": request.dry_run,
             "code": result.status,
@@ -1426,9 +1426,17 @@ class OyunforGiftCard(_PluginBase):
             "codes_enc": None,
             "codes_masked": [mask_code(code) for code in result.codes],
             "verification": result.verification,
+            "crypto": f"{job.pay_info.get('amount')} {job.pay_info.get('currency') or ''}".strip()
+            if job.pay_info.get("amount") else "",
             "balance": result.balance,
         }
-        # 保存失败也要通知本人核对购物车，避免重复操作。
+        # 即使本机存储故障也要把真实交易结果送达。内存中待补写的记录同样只含密文和掩码。
+        if result.codes:
+            try:
+                record["codes_enc"] = self._vault.encrypt(result.codes, purpose="codes")
+            except Exception as err:
+                record["storage_warning"] = "兑换码加密失败，未保存原码，请到已购商品页核对"
+                logger.error(f"Oyunfor：兑换码加密失败（{type(err).__name__}）")
         try:
             history = self._history() + [record]
             cutoff = (self._now() - timedelta(days=self._history_days)).strftime("%Y-%m-%d %H:%M:%S")
@@ -1436,7 +1444,7 @@ class OyunforGiftCard(_PluginBase):
             self._pending_history = ()
         except Exception as err:
             self._pending_history = (*self._pending_history, record)[-500:]
-            record["storage_warning"] = "本次记录暂未写入数据库，请先核对购物车，不要重复加购"
+            record["storage_warning"] = "本次记录暂未写入数据库，请核对已购商品，避免重复购买"
             logger.error(f"Oyunfor：保存购买记录失败（{type(err).__name__}）")
         try:
             self._save_result_metadata(result, recorder)
@@ -1446,6 +1454,10 @@ class OyunforGiftCard(_PluginBase):
         self._notify_result(job, request, result, record)
 
     def _save_result_metadata(self, result: PurchaseResult, recorder: StepRecorder):
+        if result.codes:
+            fingerprints = list(self.get_data("known_fp") or [])
+            fingerprints.extend(self._vault.fingerprint(code) for code in result.codes)
+            self.save_data("known_fp", list(dict.fromkeys(fingerprints))[-5000:])
         if recorder.last_screenshot:
             self.save_data("last_screenshot", str(recorder.last_screenshot))
         if result.balance is not None:
@@ -1460,24 +1472,36 @@ class OyunforGiftCard(_PluginBase):
         if record.get("product"):
             lines.append(f"🎁 {record['product']} × {record['quantity']}")
         if result.total is not None:
-            lines.append(f"购物车总价 {result.total:.2f} TL")
-            if result.due is not None and result.due != result.total:
-                lines.append(f"优惠后应付 {result.due:.2f} TL")
-        if result.message:
-            lines.append(result.message)
-        buttons = None
-        if result.status in ("checkout_ready", "dry_run") and result.checkout_url:
-            # 链接不携带会话、用户信息、订单号或支付参数，也不转发站点返回的任意网址。
-            url = BASE_URL + OYUNFOR_CART_PATH
-            lines.append("请用同一账号和原浏览器会话打开，若购物车为空或信息不同，请停止并核对。")
-            lines.append(url)
-            label = "查看演练购物车" if request.dry_run else "前往 Oyunfor 手动结算"
-            buttons = [[{"text": label, "url": url}]]
+            paid_by = result.paid_by or request.pay_mode
+            if paid_by == "balance" and request.pay_mode in ("card", "binance"):
+                # 设置的是银行卡 / 币安，但余额够付，网站直接用余额下单了
+                how = "余额够付，直接用余额支付，" + ("没有刷卡" if request.pay_mode == "card" else "没有用币安")
+            elif paid_by in ("card", "binance") and result.charge is not None:
+                # 余额不够：只用银行卡 / 币安补差额，其余从余额扣
+                how = f"{PAY_MODE_SHORT.get(paid_by, paid_by)}补 {result.charge:.2f} TL，其余从余额扣"
+            else:
+                how = PAY_MODE_SHORT.get(paid_by, paid_by)
+            lines.append(f"💳 应付：{result.total:.2f} TL（{how}）")
+        if job.pay_info.get("amount"):
+            lines.append(f"🪙 币安付款：{job.pay_info['amount']} {job.pay_info.get('currency') or ''}".rstrip())
+        if result.codes:
+            for code in result.codes:
+                lines.append(f"🔑 {code if self._show_code else mask_code(code)}")
+            lines.append("兑换：App Store → 账户 → 兑换充值卡或代码（需土耳其区 Apple 账户）")
+        if result.message and result.status != "success":
+            lines.append(f"💬 {result.message}")
+        if result.balance is not None:
+            lines.append(f"💰 购买前余额：{result.balance:.2f} TL")
         if record.get("storage_warning"):
             lines.append(f"⚠️ {record['storage_warning']}")
+        if result.status in ("unknown", "partial", "paid_no_code") or record.get("storage_warning"):
+            lines.append(f"核对订单：{BASE_URL}/profil/aldiklarim")
         lines.append(f"⏱ 用时 {result.elapsed:.1f} 秒 · {record['date']}")
-        self.send(job.reply, f"【Oyunfor {status_text}】", "\n".join(lines), buttons=buttons,
-                  force=self._has_target(job.reply))
+        title = f"【Oyunfor {status_text}】"
+        # 已付款/结果未知/有码的结果一定通知；其他结果按通知开关。含兑换码的消息不写入 MoviePilot 消息历史
+        important = result.status in SPENT_STATUSES or bool(result.codes)
+        self.send(job.reply, title, "\n".join(lines), force=important or self._has_target(job.reply),
+                  save_history=not result.codes)
 
     def _history(self) -> List[dict]:
         history = self.get_data("history") or []
@@ -1504,10 +1528,11 @@ class OyunforGiftCard(_PluginBase):
 
     def get_command(self) -> List[Dict[str, Any]]:
         commands = [
-            ("", "Oyunfor 选择面额，确认后核验购物车，付款和 3DS 由本人完成"),
-            ("buy", "Oyunfor 准备购物车（同 /oyunfor，参数为面额和数量，如 250 2）"),
-            ("code", "仅提交 Oyunfor 登录验证码，请勿发送银行或 3DS 验证码"),
-            ("cancel", "Oyunfor 取消当前任务"),
+            ("", "Oyunfor 买礼品卡：发 /oyunfor 弹出面额按钮；/oyunfor 250 直接买 1 张 250 TL"),
+            ("buy", "Oyunfor 购买礼品卡（同 /oyunfor；参数：面额 数量，如 250 2）"),
+            ("code", "Oyunfor 提交验证码（参数：验证码；不带参数=已在App确认）"),
+            ("paid", "Oyunfor 我已用币安付款（让插件去订单页确认）"),
+            ("cancel", "Oyunfor 取消当前购买"),
             ("status", "Oyunfor 查看购买进度，空闲时检查登录、余额和今日次数"),
         ]
         return [{
@@ -1544,7 +1569,7 @@ class OyunforGiftCard(_PluginBase):
         actor = self._actor(reply)
         return actor is not None and (not job or self._actor(job.reply) == actor)
 
-    def _issue_confirmation(self, reply: Optional[dict], preview: PurchaseRequest,
+    def _issue_confirmation(self, reply: Optional[dict], amount: int, quantity: int,
                             force_dry: bool = False) -> str:
         actor = self._actor(reply)
         if actor is None:
@@ -1553,10 +1578,8 @@ class OyunforGiftCard(_PluginBase):
         token = secrets.token_hex(8)
         with self._confirm_lock:
             self._confirmations = {key: item for key, item in self._confirmations.items() if item[0] > now}
-            self._confirmations[actor] = (now + BUY_BUTTON_TTL, token, preview.amount, preview.quantity,
-                                          self._dry_run, bool(force_dry))
-            # 同时发布按钮和预热目标，避免较早的选项迟到后覆盖新选择。
-            self.start_warmup(reply, preview, token)
+            self._confirmations[actor] = (now + BUY_BUTTON_TTL, token, amount, quantity,
+                                                        self._pay_mode, self._dry_run, bool(force_dry))
         return token
 
     def _consume_confirmation(self, reply: dict, token: str, action: str, amount: int, quantity: int) -> bool:
@@ -1568,8 +1591,8 @@ class OyunforGiftCard(_PluginBase):
             item = self._confirmations.get(actor)
             if (not item or item[0] <= time.monotonic() or not token
                     or not secrets.compare_digest(item[1], token)
-                    or item[2:5] != (amount, quantity, self._dry_run)
-                    or (action == "buy" and (self._dry_run or item[5]))
+                    or item[2:6] != (amount, quantity, self._pay_mode, self._dry_run)
+                    or (action == "buy" and (self._dry_run or item[6]))
                     ):
                 return False
             del self._confirmations[actor]
@@ -1583,20 +1606,16 @@ class OyunforGiftCard(_PluginBase):
         if not notice:
             with self._confirm_lock:
                 self._confirmations.pop(self._actor(reply), None)
-            if self._can_control(reply):
-                self.stop_warmup()
         plugin_id = self.__class__.__name__
         amounts = self._menu_amounts()
         rows = [[{"text": f"{a} TL", "callback_data": f"[PLUGIN]{plugin_id}|pick:{a}:1"} for a in amounts[i:i + 4]]
                 for i in range(0, len(amounts), 4)]
         rows.append([{"text": "❌ 不买了", "callback_data": f"[PLUGIN]{plugin_id}|nobuy"}])
-        lines = ["选好面额后请确认加购。插件会核对实时商品，确认后才会改动购物车。",
-                 "付款和 3DS 请在 Oyunfor 官网完成。",
-                 f"也可发送 {self._cmd('')} 250，或 {self._cmd('')} 250 2 准备两张。"]
-        if self._max_total:
-            lines.append(f"单笔上限 {self._max_total:g} TL")
+        lines = [f"付款方式：{PAY_MODE_SHORT[self._pay_mode]}" + (f"；单笔上限 {self._max_total:g} TL" if self._max_total else ""),
+                 "点面额后会再确认一次，确认了才开始买。",
+                 f"也可以直接发：{self._cmd('')} 250（买 1 张）、{self._cmd('')} 375 2（任意 100~2000 的面额 × 2 张）"]
         if self._dry_run:
-            lines.append("当前为演练模式，也会修改购物车。")
+            lines.append("⚠️ 现在开着「演练模式」：只会走到付款前一步，不扣款")
         if notice:
             lines.insert(0, notice)
         self.send(reply, "【Oyunfor 选择面额】", "\n".join(lines), buttons=rows, force=True, save_history=False,
@@ -1608,21 +1627,17 @@ class OyunforGiftCard(_PluginBase):
         if self._actor(reply) is None:
             self.send(reply, "【Oyunfor】", "缺少完整会话身份，请使用同一消息渠道发送命令", force=True, save_history=False)
             return
-        if amount not in MENU_AMOUNTS:
-            self.send(reply, "【Oyunfor】", "只支持八个固定面额，不能购买自定义金额卡", force=True, save_history=False)
-            return
         plugin_id = self.__class__.__name__
-        item = self._quick_item(amount)
+        item = self._quick_item(amount) if self._quick_mode else None
         price = (item or {}).get("price")
         estimate = price * quantity if price else None
-        preview = PurchaseRequest(amount=amount, product_url=self._fixed_product_url(amount),
-                                  quantity=quantity, quick_item=item)
-        stamp = self._issue_confirmation(reply, preview, force_dry=force_dry)
+        self.start_warmup(reply, estimated=estimate or amount * quantity)
+        stamp = self._issue_confirmation(reply, amount, quantity, force_dry=force_dry)
         go = "dry" if self._dry_run or force_dry else "buy"
         rows = [
             [{"text": f"{'✓ ' if q == quantity else ''}{q} 张", "callback_data": f"[PLUGIN]{plugin_id}|pick:{amount}:{q}:{'dry' if force_dry else 'live'}"}
              for q in (1, 2, 3, 5)],
-            [{"text": f"确认加购 {amount} TL × {quantity}" if go == "buy" else f"🧪 演练 {amount} TL × {quantity}",
+            [{"text": f"✅ 购买 {amount} TL × {quantity}" if go == "buy" else f"🧪 演练 {amount} TL × {quantity}",
               "callback_data": f"[PLUGIN]{plugin_id}|{go}:{amount}:{quantity}:{stamp}"}],
             [{"text": "🧪 只演练", "callback_data": f"[PLUGIN]{plugin_id}|dry:{amount}:{quantity}:{stamp}"},
              {"text": "↩️ 换面额", "callback_data": f"[PLUGIN]{plugin_id}|menu"},
@@ -1633,15 +1648,13 @@ class OyunforGiftCard(_PluginBase):
         lines = [f"🎁 {amount} TL App Store 卡 × {quantity}（面额合计 {amount * quantity} TL）",
                  (f"参考总价 {estimate:.2f} TL（上次商品信息），应付以购物车为准" if estimate
                   else "实际售价可能与面额不同，应付以购物车为准"),
-                 "仅准备购物车。付款和 3DS 验证由你在官网完成。",
+                 f"付款方式：{PAY_MODE_SHORT[self._pay_mode]}" + ("（余额优先，不足时补差额）" if self._pay_mode != "balance" else ""),
                  f"按钮 {BUY_BUTTON_TTL // 60} 分钟内有效，仅能确认一次。"]
-        if self._clear_cart:
-            lines.append("已开启清理购物车，遇到其他商品时可能移除它们。")
         if self._max_total and (estimate or amount * quantity) > self._max_total + 0.001:
             lines.append(f"⚠️ 预计超过单笔上限 {self._max_total:g} TL，请核对数量")
         if self._dry_run or force_dry:
-            lines.append("演练也会修改购物车，不会提交订单。")
-        self.send(reply, "【Oyunfor 确认加购】", "\n".join(lines), buttons=rows, force=True, save_history=False,
+            lines.append("⚠️ 现在是「演练」：只会走到付款前一步，不扣款。")
+        self.send(reply, "【Oyunfor 确认购买】", "\n".join(lines), buttons=rows, force=True, save_history=False,
                   edit=edit)
 
     def handle_buy_button(self, reply: dict, text: str, edit: Optional[dict] = None) -> bool:
@@ -1676,12 +1689,12 @@ class OyunforGiftCard(_PluginBase):
             return True
         if not self._consume_confirmation(reply, stamp, action, amount, quantity):
             # 迟到的回调不能覆盖正在进行中的取消按钮，也不能使更新的确认失效。
-            self.send_amount_menu(reply, notice="⌛ 这次确认已过期、已使用或已取消，未重复加购")
+            self.send_amount_menu(reply, notice="⌛ 这次确认已过期、已使用或已取消，未重复下单")
             return True
-        # 「开始准备购物车」也改在这条消息上（带一个取消按钮）
+        # 「开始购买」也改在这条消息上（带一个取消按钮）
         start_reply = dict(reply, edit=edit) if edit else reply
         ok, message = self.start_purchase(amount=amount, quantity=quantity, reply=start_reply, trigger="按钮",
-                                          force_dry=action == "dry", confirmation=stamp)
+                                          force_dry=action == "dry")
         if not ok:
             again = [[{"text": "🔄 重新选面额", "callback_data": f"[PLUGIN]{plugin_id}|menu"}]]
             self.send(reply, "【Oyunfor】", message, buttons=again, force=True, edit=edit)
@@ -1713,21 +1726,25 @@ class OyunforGiftCard(_PluginBase):
             if error:
                 self.send(reply, "【Oyunfor】", f"{error}\n用法：{self._cmd('')} [面额] [数量] [dry]，如 {self._cmd('')} 250 1；只发 {self._cmd('')} 会弹出面额按钮", force=True)
                 return
-            # 演练同样会写入购物车。消息命令一律先确认面额，不能直接使用定时任务的默认值。
-            if url or amount not in MENU_AMOUNTS:
-                self.send(reply, "【Oyunfor】", f"只支持固定面额 100、250、500、1000、1250、1500、1750、2000 TL。"
-                          f"请使用 {self._cmd('')} 250 2 确认加购，消息命令不接受商品链接。", force=True,
-                          save_history=False)
+            if amount is not None and not url:
+                # 命令带面额也必须经过带身份绑定的二次确认按钮。
+                self.send_buy_confirm(reply, amount, quantity, force_dry=force_dry)
                 return
-            self.send_buy_confirm(reply, amount, quantity, force_dry=force_dry)
+            if url and not self._dry_run:
+                self.send(reply, "【Oyunfor】", "真实模式不接受命令直接下单外部商品链接，请从插件设置或面额按钮发起并手工确认", force=True)
+                return
+            ok, message = self.start_purchase(amount=amount, product_url=url, quantity=quantity, reply=reply,
+                                              trigger="命令", force_dry=force_dry)
+            if not ok:
+                self.send(reply, "【Oyunfor】", message, force=True)
         elif name == "code":
             ok, message = self.submit_code(arg_str)
             self.send(reply, "【Oyunfor 验证】", message, force=True, save_history=False)
         elif name == "paid":
-            message = "请直接在 Oyunfor 官网完成付款和 3DS 验证，插件不接收付款确认。"
+            ok, message = self.submit_code("ok")
             self.send(reply, "【Oyunfor】", message, force=True)
         elif name == "cancel":
-            ok, message = self.cancel_job(reply)
+            ok, message = self.cancel_job()
             self.send(reply, "【Oyunfor】", message, force=True)
         elif name == "status":
             ok, message = self.start_check(reply=reply)
@@ -1753,22 +1770,22 @@ class OyunforGiftCard(_PluginBase):
             self.handle_text_code(reply, str(data.get("input_text") or ""))
             return
         if text.startswith("plugin_input_cancel|"):
-            ok, message = self.cancel_job(reply)
+            ok, message = self.cancel_job()
             self.send(reply, "【Oyunfor】", message, force=True, save_history=False)
             return
         if text.startswith("plugin_input_expired|"):
             return
         if text in ("approved", "paid"):
-            message = "请直接在 Oyunfor 官网完成付款和 3DS 验证，插件不接收付款确认。"
+            ok, message = self.submit_code("ok")
         elif text == "resend":
             job = self._job
-            if not job or job.waiting != "login":
+            if not job or not job.waiting:
                 ok, message = False, "现在没有在等验证码"
             else:
                 job.inbox.put("resend")
                 ok, message = True, "好的，正在重新请求验证码，收到后直接发给我"
         elif text == "cancel":
-            ok, message = self.cancel_job(reply)
+            ok, message = self.cancel_job()
         else:
             edit = {"message_id": data.get("original_message_id"), "chat_id": data.get("original_chat_id"),
                     "source": data.get("source")}
@@ -1785,7 +1802,7 @@ class OyunforGiftCard(_PluginBase):
         if not event or self._input_manager():
             return
         job = self._job
-        if not job or job.waiting != "login" or not getattr(job, "text_input", False):
+        if not job or not job.waiting or job.waiting == "binance" or not getattr(job, "text_input", False):
             return
         data = event.event_data or {}
         reply = job.reply or {}
@@ -1803,9 +1820,11 @@ class OyunforGiftCard(_PluginBase):
             {"path": "/secure", "endpoint": self.api_secure_submit, "methods": ["POST"], "auth": "bear",
              "allow_anonymous": False,
              "summary": "提交安全录入（一次性令牌）"},
-            {"path": "/code", "endpoint": self.api_code, "methods": ["GET"], "summary": "提交 Oyunfor 登录验证码",
-             "description": "只在等待登录验证时使用，禁止提交银行验证码"},
+            {"path": "/code", "endpoint": self.api_code, "methods": ["GET"], "summary": "提交验证码",
+             "description": "参数 code=验证码；code=ok 表示已在 App 中确认"},
             {"path": "/cancel", "endpoint": self.api_cancel, "methods": ["GET"], "summary": "取消当前购买"},
+            {"path": "/qr", "endpoint": self.api_qr, "methods": ["GET"], "allow_anonymous": True,
+             "summary": "当前币安付款二维码（一次性令牌，任务结束即失效）"},
             {"path": "/debug", "endpoint": self.api_debug, "methods": ["GET"],
              "summary": "下载最近一次运行的截图与页面（zip，解密后打包）", "description": "参数 run=运行编号，留空为最近一次"},
         ]
@@ -1875,7 +1894,6 @@ class OyunforGiftCard(_PluginBase):
             if not self._check_secure_token(token, subject, consume=False):
                 return self._secure_error(SECURE_TICKET_ERROR, 403)
             updates: Dict[str, Optional[str]] = {}
-            basket = ""
             errors: List[str] = []
             for key, label, _ in FIELDS:
                 raw = form.get(key, "")
@@ -1884,16 +1902,12 @@ class OyunforGiftCard(_PluginBase):
                     errors.append(f"{label}：只接受文本")
                 elif clear:
                     updates[key] = None
-                elif raw.strip() and key.startswith("card_"):
-                    errors.append("银行卡信息仅可删除，请在官网付款")
                 elif raw.strip():
                     value, error = validate(key, raw)
                     if error:
                         errors.append(f"{label}：{error}")
                     else:
                         updates[key] = value
-                        if key == "cookie":
-                            basket = parse_cookie(raw).get("InBasket", "")
             if errors:
                 # 校验失败不保存、不消耗票据，允许修改后重试。
                 return self._secure_error("；".join(errors), 400)
@@ -1902,7 +1916,7 @@ class OyunforGiftCard(_PluginBase):
             if not updates:
                 message = "没有填写任何内容，保持不变"
             else:
-                self.store_secrets(updates, basket=basket)
+                self.store_secrets(updates)
                 changed = "、".join(label for key, label, _ in FIELDS if key in updates)
                 message = f"已加密保存：{changed}"
                 logger.info(f"Oyunfor：安全录入已更新 {len(updates)} 项（内容不记录）")
@@ -1913,6 +1927,17 @@ class OyunforGiftCard(_PluginBase):
     def api_code(self, code: str = "") -> dict:
         ok, message = self.submit_code(code)
         return {"success": ok, "message": message}
+
+    def api_qr(self, token: str = ""):
+        from starlette.responses import JSONResponse, Response
+
+        job = self._job
+        if not job or not job.qr_path or not token or not secrets.compare_digest(token, job.qr_token):
+            return JSONResponse({"success": False, "message": "没有可用的付款二维码"}, status_code=404)
+        data = self._read_run_file(job.qr_path)
+        if not data:
+            return JSONResponse({"success": False, "message": "没有可用的付款二维码"}, status_code=404)
+        return Response(data, media_type="image/png", headers={"Cache-Control": "no-store"})
 
     def api_cancel(self) -> dict:
         ok, message = self.cancel_job()
@@ -1955,12 +1980,12 @@ class OyunforGiftCard(_PluginBase):
                     "kwargs": {},
                 })
             except Exception as err:
-                logger.error(f"Oyunfor：定时演练周期 {self._cron} 无效 - {err}")
+                logger.error(f"Oyunfor：定时购买周期 {self._cron} 无效 - {err}")
         keep = self._keepalive_trigger()
         if self._keepalive_cron and not keep:
             logger.error(f"Oyunfor：检查 Cookie 的周期「{self._keepalive_cron}」无效，请填 cron 表达式，如 0 9 * * *")
         if keep:
-            # 保持用户原有的 Cookie 检查时间。
+            # 定时检查 Cookie（顺便刷新登录状态和快速下单的商品编号）
             services.append({
                 "id": f"{self.__class__.__name__}Keepalive",
                 "name": f"{self.plugin_name}（检查 Cookie）",
@@ -1968,12 +1993,12 @@ class OyunforGiftCard(_PluginBase):
                 "func": self.run_keepalive,
                 "kwargs": {},
             })
-        if self._quick_mode:
+        elif self._quick_mode:
+            # 快速下单：每天凌晨刷新一次各面额的商品编号
             services.append({
                 "id": f"{self.__class__.__name__}Catalog",
                 "name": f"{self.plugin_name}（刷新商品编号）",
-                "trigger": CronTrigger(hour=CATALOG_REFRESH_HOUR, minute=CATALOG_REFRESH_MINUTE,
-                                       timezone=settings.TZ),
+                "trigger": CronTrigger(hour=CATALOG_REFRESH_HOUR, minute=CATALOG_REFRESH_MINUTE),
                 "func": self.refresh_catalog,
                 "kwargs": {},
             })
@@ -1981,9 +2006,9 @@ class OyunforGiftCard(_PluginBase):
 
     def run_scheduled(self):
         if not self._dry_run:
-            message = "定时任务仅支持演练，请从消息渠道选择面额并确认加购"
+            message = "真实模式不会由定时任务自动下单，请从消息渠道选择面额并点击确认购买"
             logger.info(f"Oyunfor：定时购买 - {message}")
-            self.send(None, "【Oyunfor 未执行加购】", message, force=True)
+            self.send(None, "【Oyunfor 真实购买未执行】", message, force=True)
             return
         ok, message = self.start_purchase(trigger="定时演练", force_dry=True)
         logger.info(f"Oyunfor：定时演练 - {message}")
@@ -2030,7 +2055,7 @@ class OyunforGiftCard(_PluginBase):
 
     def run_keepalive(self, attempt: int = 1):
         """
-        定时用插件保存的登录状态打开 Oyunfor，检查 Cookie 是否有效。
+        定时：用插件保存的登录状态打开 Oyunfor，看 Cookie 是否还有效（顺便刷新登录状态和快速下单的商品编号）。
         失效（自动重新登录也不行）才发消息；有效不打扰；网站打不开等没能确认时过一会儿再试，不发消息。
         """
         if not self._enabled:
@@ -2078,12 +2103,18 @@ class OyunforGiftCard(_PluginBase):
         creds: Dict[str, str] = {}
         session: Optional[Session] = None
         info: Dict[str, Any] = {"logged_in": None, "balance": None, "message": ""}
+        catalog: Dict[int, Dict[str, Any]] = {}
         try:
             creds = self.read_secrets()
             session = self._new_session(recorder, creds)
             # 没登录时有账号密码会自动重新登录（要邮箱验证码时会发消息问你）
             info = check_account(session, login=self._login_of(creds), interaction=_PluginInteraction(self, job))
             if info.get("logged_in") is not False:
+                if self._quick_mode:
+                    try:
+                        catalog = self._save_catalog(read_catalog(session))
+                    except Exception as err:  # noqa
+                        recorder.note(f"刷新商品编号没成功（不影响检查）：{type(err).__name__}")
                 self._save_state(session, keep=True)
             else:
                 # 登录状态已失效：丢掉保存的状态，下次用安全录入里的 Cookie 重新开始
@@ -2104,7 +2135,7 @@ class OyunforGiftCard(_PluginBase):
         if logged is True:
             balance = info.get("balance")
             logger.info("Oyunfor：Cookie 检查通过（已登录" + (f"，余额 {balance:.2f} TL" if isinstance(balance, (int, float))
-                                                       else "") + "）")
+                                                       else "") + "）" + (f"，商品编号已刷新 {len(catalog)} 个" if catalog else ""))
         elif logged is False:
             self.notify_cookie_invalid(info)
         else:
@@ -2145,7 +2176,7 @@ class OyunforGiftCard(_PluginBase):
         if vault_mismatch:
             alert = {
                 "type": "warning", "variant": "tonal", "density": "compact",
-                "text": (f"⚠️ 检测到 {ENV_NAME} 已变更或与加密数据不匹配，之前保存的登录信息已无法解密。"
+                "text": (f"⚠️ 检测到 {ENV_NAME} 已变更或与加密数据不匹配，之前保存的账号、Cookie、银行卡已无法解密。"
                          "请点击右侧「安全录入」重新填写。")
             }
         else:
@@ -2163,7 +2194,7 @@ class OyunforGiftCard(_PluginBase):
                 {"component": "VBtn", "props": {"type": "button", "onClick": secure_onclick(self.__class__.__name__),
                                                 "color": "primary", "block": True,
                                                 "variant": "tonal", "prepend-icon": "mdi-lock"},
-                 "text": "安全录入账号 / Cookie"}]},
+                 "text": "安全录入账号 / Cookie / 银行卡"}]},
         ]}]
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
@@ -2181,16 +2212,18 @@ class OyunforGiftCard(_PluginBase):
                      model="product_url", label="商品链接", placeholder=DEFAULT_PRODUCT_URL),
             ]},
             {"component": "VRow", "content": [
-                hint(4, "VTextField", "商品总价超过上限就停止，0 为不限", model="max_total", label="单笔上限（TL）", type="number"),
-                hint(4, "VTextField", "按已准备的购物车计，演练不计，0 为不限", model="daily_limit", label="每日准备结算上限", type="number"),
-                hint(4, "VCronField", "留空不定时", model="cron", label="定时演练"),
+                hint(4, "VTextField", "应付超过就停下；0 = 不限", model="max_total", label="单笔上限（TL）", type="number"),
+                hint(4, "VTextField", "含结果未知和未取齐码的订单。演练不计，0 为不限", model="daily_limit", label="每日最多下单", type="number"),
+                hint(4, "VCronField", "留空不定时", model="cron", label="定时购买"),
             ]},
             {"component": "VRow", "content": [
                 hint(4, "VCronField", "默认每天 09:00；Cookie 失效时发消息提醒你，有效就不打扰；留空不检查",
                      model="keepalive_cron", label="检查 Cookie"),
             ]},
             {"component": "VRow", "content": [
-                hint(8, "VTextField", "仅等待 Oyunfor 登录验证码", model="verify_timeout", label="登录验证等待（秒）",
+                hint(4, "VTextField", "等你在 App 确认 / 回复验证码", model="verify_timeout", label="验证等待（秒）",
+                     type="number"),
+                hint(4, "VTextField", "币安付款码推送后等多久", model="pay_timeout", label="币安付款等待（分钟）",
                      type="number"),
                 hint(4, "VTextField", "打开页面、等 Cloudflare", model="nav_timeout", label="页面超时（秒）", type="number"),
             ]},
@@ -2199,18 +2232,20 @@ class OyunforGiftCard(_PluginBase):
                 col(9, "VTextField", model="proxy_url", label="代理地址", placeholder="http://user:pass@host:port"),
             ]},
             {"component": "VRow", "content": [
-                hint(4, "VSwitch", "只在登录或访问页面需要浏览器时使用", model="headless", label="无头浏览器"),
-                hint(4, "VSwitch", "演练也适用。关闭时遇到其他商品会停止", model="clear_cart", label="加购前移除其他商品"),
-                hint(4, "VTextField", "加密保存的截图保留几次", model="keep_runs", label="保留运行记录", type="number"),
+                hint(3, "VSwitch", "默认有头，更容易过 Cloudflare", model="headless", label="无头浏览器"),
+                hint(3, "VSwitch", "确认后移除不匹配的商品，演练也适用。关闭时遇到其他商品会停止", model="clear_cart", label="下单前清空购物车"),
+                hint(3, "VSwitch", "关闭则只显示首尾 4 位", model="show_code", label="通知显示完整兑换码"),
+                hint(3, "VTextField", "加密保存的截图保留几次", model="keep_runs", label="保留运行记录", type="number"),
             ]},
             {"component": "VRow", "content": [
-                hint(3, "VSwitch", "优先通过接口核对商品和购物车，需要时用浏览器登录",
+                hint(3, "VSwitch", "购物车和余额下单优先使用接口。需要登录、付款或点击显示兑换码时启动浏览器",
                      model="direct", label="直连模式"),
                 hint(3, "VSwitch", "浏览器里点击之间的停顿缩短到约 30%；遇到网站拦截再关掉", model="fast_mode",
                      label="快速模式"),
-                hint(6, "VSwitch", f"每天 {CATALOG_REFRESH_HOUR:02d}:{CATALOG_REFRESH_MINUTE:02d} 按 MoviePilot 时区刷新商品编号。"
-                                   f"选固定面额时提前核对实时商品，有效期 {PRODUCT_CHECK_TTL} 秒。确认后仍会检查购物车。",
-                     model="quick_mode", label="只读预热"),
+                hint(6, "VSwitch", "缓存固定和自定义面额商品编号。选面额时只读预热，确认后才改购物车。"
+                                   "检查 Cookie 时顺便刷新商品编号（不检查时凌晨 "
+                                   f"{CATALOG_REFRESH_HOUR:02d}:{CATALOG_REFRESH_MINUTE:02d} 刷新）",
+                     model="quick_mode", label="快速下单"),
             ]},
             {"component": "VRow", "content": [
                 hint(12, "VTextarea", "页面结构与预期不同时使用，键名见插件说明", model="selectors",
@@ -2222,17 +2257,27 @@ class OyunforGiftCard(_PluginBase):
             "content": self._security_block() + [
                 {"component": "VRow", "content": [
                     col(3, "VSwitch", model="enabled", label="启用插件"),
-                    hint(3, "VSwitch", "演练也会修改购物车。所有模式都不自动付款", model="dry_run", label="演练模式", color="warning"),
-                    hint(3, "VSwitch", "仅限演练模式", model="onlyonce", label="立即演练一次"),
+                    hint(3, "VSwitch", "只走到付款前一步，不扣款", model="dry_run", label="演练模式", color="warning"),
+                    hint(3, "VSwitch", "保存后马上执行一次", model="onlyonce", label="立即购买一次"),
                     col(3, "VSwitch", model="notify", label="发送通知"),
                 ]},
                 {"component": "VRow", "content": [
-                    hint(6, "VTextField", "固定面额不能用自定义卡代替", model="amount", label="面额（TL）"),
-                    col(6, "VTextField", model="quantity", label="数量", type="number"),
+                    hint(4, "VTextField", "如 100、250、500；没有时用「100 - 2000 TL」自定义金额", model="amount",
+                         label="面额（TL）"),
+                    col(4, "VTextField", model="quantity", label="数量", type="number"),
+                    col(4, "VSelect", model="pay_mode", label="付款方式", items=[
+                        {"title": "账户余额", "value": "balance"},
+                        {"title": "币安支付（推送付款码给你）", "value": "binance"},
+                        {"title": "银行卡（App 确认 / 验证码转发给你）", "value": "card"},
+                    ]),
                 ]},
-                {"component": "VAlert", "props": {
-                    "type": "info", "variant": "tonal", "density": "compact",
-                    "text": "插件只准备购物车，核对面额、数量和总价后停止。请登录同一 Oyunfor 账号，在官网手动付款并完成 3DS。"}},
+                {"component": "VRow", "props": {"show": "{{pay_mode == 'card'}}"}, "content": [
+                    {"component": "VCol", "props": {"cols": 12}, "content": [
+                        {"component": "VAlert", "props": {
+                            "type": "info", "variant": "tonal", "density": "compact",
+                            "text": "银行卡信息在上面的「安全录入」里填写（加密保存）。需要验证时会推送消息告诉你是"
+                                    "「在 App 里确认」还是「回复验证码」。"}}]},
+                ]},
                 {"component": "VExpansionPanels", "props": {"variant": "accordion", "class": "mt-2"}, "content": [
                     {"component": "VExpansionPanel", "props": {"title": "高级设置（一般不用改）"}, "content": [
                         {"component": "VExpansionPanelText", "content": advanced}]}]},
@@ -2240,12 +2285,13 @@ class OyunforGiftCard(_PluginBase):
         }]
         model = {
             "enabled": False, "dry_run": True, "onlyonce": False, "notify": True,
-            "amount": "250", "quantity": 1,
+            "amount": "250", "quantity": 1, "pay_mode": "balance",
             "product_url": DEFAULT_PRODUCT_URL, "max_total": 2000, "daily_limit": 3, "cron": "",
             "keepalive_cron": DEFAULT_KEEPALIVE_CRON,
-            "verify_timeout": 300, "nav_timeout": 60,
+            "verify_timeout": 300, "pay_timeout": 15, "nav_timeout": 60,
             "use_proxy": False, "proxy_url": "",
-            "headless": False, "clear_cart": False, "fast_mode": True, "quick_mode": True, "direct": True,
+            "headless": False, "clear_cart": True, "fast_mode": True, "quick_mode": True, "direct": True,
+            "show_code": True,
             "keep_runs": 10,
             "selectors": "", "history_days": 180,
         }
@@ -2272,18 +2318,35 @@ class OyunforGiftCard(_PluginBase):
                 "text": f"没有可用的加密口令（{ENV_NAME}），插件不能保存或使用账号信息。请打开插件设置查看说明。"}})
         all_history = self._history()
         account = self.get_data("account") or {}
-        today_count = self.today_checkout_count(all_history)
+        now_dt = self._now()
+        month_prefix = now_dt.strftime("%Y-%m")
+        today_count = self.today_spent_count(all_history)
         limit_text = f"{today_count}/{self._daily_limit}" if self._daily_limit else f"{today_count}/不限"
+        month_success = [
+            item for item in all_history
+            if str(item.get("date", "")).startswith(month_prefix)
+            and item.get("code") == "success" and not item.get("dry_run")
+        ]
+        month_total = sum(float(item.get("total") or 0) for item in month_success)
         acc_balance = account.get("balance")
         bal_summary = f"{acc_balance:.2f} TL" if isinstance(acc_balance, (int, float)) else "未知"
         blocks.append({"component": "VAlert", "props": {
             "type": "info", "variant": "tonal", "density": "compact", "class": "mb-3",
-            "text": f"今日准备结算 {limit_text} ｜ 最近余额 {bal_summary} ｜ 插件不跟踪官网付款结果",
+            "text": f"今日已用：{limit_text} ｜ 本月成功：{len(month_success)} 笔（{month_total:.2f} TL） ｜ 最近余额：{bal_summary}",
         }})
         job = self._job
         if job:
-            if job.waiting == "login":
-                text = f"登录需要验证码，请发送 {self._cmd('code')} 登录码。不要发送银行验证码。"
+            if job.waiting == "binance":
+                info = job.pay_info
+                text = (f"金额 {info.get('amount') or '?'} {info.get('currency') or ''}，用币安 App 扫下面的二维码"
+                        + (f"，或打开付款链接：{(info.get('links') or [''])[0]}" if info.get("links") else "")
+                        + f"。付好后会自动取码；没动静就发 {self._cmd('paid')}。")
+                blocks.append({"component": "VAlert", "props": {"type": "warning", "variant": "tonal", "class": "mb-3",
+                                                                "title": "等待你用币安付款", "text": text}})
+                blocks += self._image_block(job.qr_path, "付款二维码", open_panel=True)
+            elif job.waiting:
+                text = (f"登录需要验证码（通常在邮箱里），发送 {self._cmd('code')} 验证码。" if job.waiting == "login"
+                        else f"付款需要验证码：发送 {self._cmd('code')} 验证码。只在 App 里确认的，确认后页面会自动继续。")
                 blocks.append({"component": "VAlert", "props": {"type": "warning", "variant": "tonal", "class": "mb-3",
                                                                 "title": "等待你完成验证", "text": text}})
             blocks.append({"component": "VAlert", "props": {
@@ -2305,13 +2368,8 @@ class OyunforGiftCard(_PluginBase):
         if not history:
             blocks.append({"component": "VAlert", "props": {
                 "type": "info", "variant": "tonal",
-                "text": f"暂无记录。先保持「演练模式」，打开「立即演练一次」保存，或在消息渠道发送 {self._cmd('')}（弹出面额按钮）。"}})
+                "text": f"暂无记录。先保持「演练模式」，打开「立即购买一次」保存，或在消息渠道发送 {self._cmd('')}（弹出面额按钮）。"}})
             return blocks
-        if all_history[-1].get("code") == "checkout_ready":
-            blocks.append({"component": "VBtn", "props": {
-                "href": BASE_URL + OYUNFOR_CART_PATH, "target": "_blank", "rel": "noopener noreferrer",
-                "color": "primary", "variant": "tonal", "class": "mb-3",
-            }, "text": "打开 Oyunfor 购物车并重新核对"})
         rows = []
         for idx, item in enumerate(history[:80]):
             codes = item.get("codes") or []
@@ -2324,7 +2382,7 @@ class OyunforGiftCard(_PluginBase):
                 codes = item["codes_masked"]
             elif item.get("codes_enc"):
                 codes = ["（历史加密）"]
-            total = item.get("due") if item.get("due") is not None else item.get("total")
+            total = item.get("total") if item.get("total") is not None else item.get("due")
             rows.append({"component": "tr", "content": [
                 {"component": "td", "props": {"class": "text-no-wrap"}, "text": item.get("date", "")},
                 {"component": "td", "text": f"{item['elapsed']:.1f}" if item.get("elapsed") is not None else "-"},
@@ -2348,7 +2406,7 @@ class OyunforGiftCard(_PluginBase):
         return blocks
 
     def stop_service(self):
-        """关闭预热连接并取消延后的定时任务。"""
+        """停止预热浏览器并取消宿主保活重试任务。"""
         job = self._job
         if job is not None:
             job.cancel.set()
@@ -2359,9 +2417,9 @@ class OyunforGiftCard(_PluginBase):
         self.stop_warmup()
         self._cancel_keepalive_timer()
         try:
-            remove_plugin_once_job(self.__class__.__name__, CATALOG_RETRY_JOB)
-        except Exception as err:  # noqa
-            logger.debug(f"Oyunfor：取消商品编号刷新失败 - {type(err).__name__}")
+            remove_plugin_once_job(self.__class__.__name__, "oyunfor_catalog_retry")
+        except Exception:  # noqa
+            pass
         try:
             remove_plugin_once_job(self.__class__.__name__, "oyunfor_purchase_once")
         except Exception:  # noqa

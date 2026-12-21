@@ -1,7 +1,7 @@
 [project]
 name = "moviepilot-plugin-oyunforgiftcard"
-version = "2.3.2"
-description = "Oyunfor App Store 礼品卡实时核验与手动结算（MoviePilot V3）"
+version = "2.4.0"
+description = "Oyunfor 礼品卡购买（MoviePilot V3）"
 requires-python = ">=3.14"
 dependencies = [
     "curl_cffi>=0.16.0,<1.0",
