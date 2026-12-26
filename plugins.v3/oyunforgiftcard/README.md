@@ -4,10 +4,11 @@
 
 V3 目前没有在 `app.sdk` 暴露插件输入交互管理器；本实现不依赖旧版内部交互模块，验证码普通消息使用已注册的 `UserMessage` 事件兜底。若宿主未来提供稳定 SDK 入口，可再启用更精确的“接管下一条消息”体验。账号、密码、Cookie、卡信息、兑换码和 `OYUNFOR_SECRET` 不进入 manifest；敏感录入仍通过加密保险箱和一次性安全页面完成，日志只记录脱敏状态。
 
-## 升级到 2.4.2
+## 升级到 2.4.3
 
 在 MoviePilot 插件市场刷新本仓库，更新「Oyunfor 礼品卡购买」。保留原来的 `OYUNFOR_SECRET` 和账号设置。更新后刷新网页，关闭旧设置页并重新打开；从 `2.3.x` 升级后，请核对设置页的「**付款方式**」（默认恢复为 `账户余额`）和「**演练模式**」是否符合你的需要。
 
+- **2.4.3**：安全加固——`fill_card()` / 卡表单检测增加严格的 `https://` 与支付网关域名白名单校验（`paytr.com` / `iyzipay.com` / `param.com.tr` / `sipay.com.tr` 及站点自身），非白名单域名一律拒绝填卡并清空内存卡号/CVV；`/api/v1/plugin/OyunforGiftCard/debug` 诊断包接口升级为与安全录入同级别的**仅限网页登录管理员 Bearer + HTTPS**（拒绝 `API_TOKEN` 匿名/参数导出）；`HttpTransport` 强制 Cookie 绑定域名与 `Secure` 属性（HTTPS 下）并逐跳校验同源禁止跨源/降级自动重定向；HTML 诊断快照与失败摘要新增 `csrf_token` / `paytrTokens` / `PHPSESSID` / `cf_clearance` / 邮箱脱敏。
 - **2.4.2**：修复 MoviePilot V3 宿主浏览器默认窄视口（`< 1200px`）触发 Oyunfor 补差额页响应式窄屏布局、导致右侧 PayTR 渠道与 `Ödeme Yap` 按钮被隐藏的问题——新建页面与进入补差额页前显式设置 `1600×900` 桌面视口，并在点选 `Kredi Kartı` 后优先直接识别已就绪的 `Ödeme Yap` 按钮。
 - **2.4.1**：加固补差额页（`/profil/odemeyap`）付款渠道加载：进入补差额页等待 `load` 以避免脚本未绑定就点击、优先匹配 `.bankaGetir` 方块并在未加载渠道时重试一次；若直接打开补差额页仍未加载渠道，自动回退到购物车点击官网「Ödeme Yap」重进一次（复核金额一致后才继续），并兜底识别改名后的 `Ödeme Yap` 按钮或直嵌银行卡表单；若仍失败，直接输出脱敏的接口状态、DOM 计数与脚本错误诊断。
 - **2.4.0**：恢复会话内自动购买与自动提取 16 位 Apple 礼品卡兑换码推送到消息渠道（支持账户余额直购、币安支付扫码/链接与银行卡 PayTR/3DS 补差额）；`parse_catalog_html` 同时兼容分类页 `.addToCart` 与商品详情页 `.productAddToCart` 按钮；修复因页面底部 `<script>` 全局弹窗模板含 `.stockNotify` / `Stok Gelince Haber Ver` 导致的假缺货误判；统一并可取消 GET 读请求重试预算（POST 加购/下单仍绝不重发）。

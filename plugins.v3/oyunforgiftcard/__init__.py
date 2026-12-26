@@ -215,7 +215,7 @@ class OyunforGiftCard(_PluginBase):
     # 插件图标
     plugin_icon = "oyunforgiftcard.png"
     # 插件版本
-    plugin_version = "2.4.2"
+    plugin_version = "2.4.3"
     # 插件作者
     plugin_author = "dagenduizhanga"
     # 作者主页
@@ -1202,7 +1202,9 @@ class OyunforGiftCard(_PluginBase):
         if state:
             cookies = [c for c in state.get("cookies") or [] if site in str(c.get("domain") or "")]
         else:
-            cookies = [{"name": name, "value": value, "domain": cookie_domain_for(name, host), "path": "/"}
+            is_https = self._base_url.lower().startswith("https://")
+            cookies = [{"name": name, "value": value, "domain": cookie_domain_for(name, host),
+                        "path": "/", "secure": is_https}
                        for name, value in parse_cookie(creds.get("cookie")).items()
                        if not (self._clear_cart and name.lower() == "inbasket")]
         if self._overrides is None or self._overrides_raw != self._selectors:
@@ -1830,8 +1832,10 @@ class OyunforGiftCard(_PluginBase):
             {"path": "/cancel", "endpoint": self.api_cancel, "methods": ["GET"], "summary": "取消当前购买"},
             {"path": "/qr", "endpoint": self.api_qr, "methods": ["GET"], "allow_anonymous": True,
              "summary": "当前币安付款二维码（一次性令牌，任务结束即失效）"},
-            {"path": "/debug", "endpoint": self.api_debug, "methods": ["GET"],
-             "summary": "下载最近一次运行的截图与页面（zip，解密后打包）", "description": "参数 run=运行编号，留空为最近一次"},
+            {"path": "/debug", "endpoint": self.api_debug, "methods": ["GET"], "auth": "bear",
+             "allow_anonymous": False,
+             "summary": "下载最近一次运行的截图与页面（仅限网页管理员，zip 解密打包）",
+             "description": "参数 run=运行编号，留空为最近一次"},
         ]
 
     @staticmethod
@@ -1948,15 +1952,25 @@ class OyunforGiftCard(_PluginBase):
         ok, message = self.cancel_job()
         return {"success": ok, "message": message}
 
-    def api_debug(self, run: str = ""):
-        from starlette.responses import JSONResponse, Response
+    def api_debug(self, request: Request, run: str = "", identity: Any = Depends(verify_token)):
+        from starlette.responses import Response
 
+        subject = self._secure_admin_sub(request, identity)
+        if subject is None:
+            return self._secure_error("诊断包导出仅限网页登录的管理员", 403)
+        allowed, encrypted = self._secure_transport(request)
+        if not allowed or not encrypted:
+            return self._secure_error("诊断包导出必须通过 HTTPS 访问", 403)
+        if not self._allow_secure_request(request):
+            return self._secure_error("请求过于频繁，请稍后再试", 429)
+        if not self._vault or not self._vault.ready:
+            return self._secure_error("加密保险箱未就绪，请检查插件设置", 403)
         runs_dir = self.get_data_path() / "runs"
         runs = sorted([p for p in runs_dir.iterdir() if p.is_dir()], key=lambda p: p.name) if runs_dir.exists() else []
         if run:
             runs = [p for p in runs if p.name == re.sub(r"[^0-9-]", "", run)]
         if not runs:
-            return JSONResponse({"success": False, "message": "没有运行记录"}, status_code=404)
+            return self._secure_error("没有运行记录", 404)
         target = runs[-1]
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -1967,9 +1981,15 @@ class OyunforGiftCard(_PluginBase):
                 name = item.name[:-4] if item.name.endswith(".enc") else item.name
                 zf.writestr(f"{target.name}/{name}", data)
         logger.info(f"Oyunfor：导出诊断包 {target.name}")
-        return Response(buffer.getvalue(), media_type="application/zip",
-                        headers={"Content-Disposition": f'attachment; filename="oyunfor-{target.name}.zip"',
-                                 "Cache-Control": "no-store"})
+        headers = {
+            "Content-Disposition": f'attachment; filename="oyunfor-{target.name}.zip"',
+            "Cache-Control": "no-store, max-age=0",
+            "Pragma": "no-cache",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "X-Frame-Options": "DENY",
+        }
+        return Response(buffer.getvalue(), media_type="application/zip", headers=headers)
 
     def get_service(self) -> List[Dict[str, Any]]:
         if not self._enabled:

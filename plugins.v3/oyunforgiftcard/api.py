@@ -525,6 +525,13 @@ def sanitize_page(html: str, custom_regex: Optional[str] = None) -> str:
     text = re.sub(r"(<input\b[^>]*?\bvalue=)([^\s\"'>][^\s>]*)", r"\1***", text, flags=re.I)
     text = re.sub(r"(<textarea\b[^>]*>)(.*?)(</textarea>)", r"\1***\3", text, flags=re.I | re.S)
     text = redact_credentials(text)
+    text = re.sub(r'(<meta\b[^>]*?\bname=["\']csrf_token["\'][^>]*?\bcontent=["\'])([^"\']*)(["\'])', r"\1***\3",
+                  text, flags=re.I)
+    text = re.sub(r'(<meta\b[^>]*?\bcontent=["\'])([^"\']*)(["\'][^>]*?\bname=["\']csrf_token["\'])', r"\1***\3",
+                  text, flags=re.I)
+    text = re.sub(
+        r'(["\']?(?:csrf_token|paytrTokens|PHPSESSID|cf_clearance|__cf_bm|_cfuvid)["\']?\s*[:=]\s*["\']?)[^"\';,\s}<>]+',
+        r"\1***", text, flags=re.I)
     if isinstance(custom_regex, str) and custom_regex and len(custom_regex) <= 512:
         try:
             compiled = re.compile(custom_regex)
@@ -565,15 +572,20 @@ class HttpTransport:
         self.session.headers.update(headers)
         if proxy:
             self.session.proxies = {"http": proxy, "https": proxy}
+        is_https = self.base_url.lower().startswith("https://")
         for cookie in clean_cookies(cookies or [], self.host):
             name, value = cookie.get("name"), cookie.get("value")
             if not name or value is None:
                 continue
-            domain = cookie.get("domain") or cookie_domain_for(name, self.host)
+            domain = str(cookie.get("domain") or cookie_domain_for(name, self.host) or "").strip()
+            if not domain:
+                continue
+            path = cookie.get("path") or "/"
+            secure = True if is_https else bool(cookie.get("secure", False))
             try:
-                self.session.cookies.set(name, value, domain=domain, path=cookie.get("path") or "/")
-            except Exception:  # noqa
-                self.session.cookies.set(name, value)
+                self.session.cookies.set(name, value, domain=domain, path=path, secure=secure)
+            except TypeError:
+                self.session.cookies.set(name, value, domain=domain, path=path)
 
     def request(self, method: str, path: str, data: Optional[Dict[str, Any]] = None) -> Reply:
         # 重试统一由 OyunforApi._send() 管理，避免直连层和接口层叠加重试预算。
@@ -598,13 +610,36 @@ class HttpTransport:
                 finally:
                     if fresh:
                         self.session.curl_options = previous
-            else:
-                resp = self.session.get(url, headers=headers, timeout=self.timeout, allow_redirects=True)
+                return Reply(status=int(resp.status_code), url=str(resp.url), text=resp.text or "",
+                             headers={k.lower(): v for k, v in resp.headers.items()})
+            origin = urlparse(self.base_url)
+            current_url = url
+            for hop in range(6):
+                resp = self.session.get(current_url, headers=headers, timeout=self.timeout, allow_redirects=False)
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                location = resp_headers.get("location", "").strip()
+                if int(resp.status_code) in (301, 302, 303, 307, 308) and location:
+                    next_url = urljoin(current_url, location)
+                    try:
+                        target = urlparse(next_url)
+                        _ = target.port
+                    except ValueError:
+                        return Reply(status=int(resp.status_code), url=next_url, text="", headers=resp_headers)
+                    if ("\\" in location or target.username is not None
+                            or (target.scheme, target.netloc) != (origin.scheme, origin.netloc)):
+                        return Reply(status=int(resp.status_code), url=next_url, text="", headers=resp_headers)
+                    if hop >= 5:
+                        raise TransportError("重定向次数过多")
+                    current_url = next_url
+                    continue
+                return Reply(status=int(resp.status_code), url=str(getattr(resp, "url", "") or current_url),
+                             text=resp.text or "", headers=resp_headers)
+            raise TransportError("重定向次数过多")
+        except TransportError:
+            raise
         except Exception as err:  # noqa
             # 连接异常原文可能包含代理凭据或带令牌的 URL。
             raise TransportError(f"网络连接异常（{type(err).__name__}）") from err
-        return Reply(status=int(resp.status_code), url=str(resp.url), text=resp.text or "",
-                     headers={k.lower(): v for k, v in resp.headers.items()})
 
     def export_cookies(self) -> List[Dict[str, Any]]:
         out = []

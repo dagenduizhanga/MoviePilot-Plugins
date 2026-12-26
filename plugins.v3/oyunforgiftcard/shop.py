@@ -120,6 +120,7 @@ LOGGED_IN_TEXT = [r"^cikis( yap)?$", r"^hesabim$", r"^siparislerim$", r"^bakiye 
 LOGGED_OUT_TEXT = [r"^giris yap$", r"^uye ol$", r"^kayit ol$", r"^giris$", r"^giris yap ?/ ?uye ol$",
                    r"^login$", r"^sign in$", r"^register$"]
 CAPTCHA_HOSTS = ("google.com/recaptcha", "recaptcha.net", "hcaptcha.com", "challenges.cloudflare.com")
+CARD_GATEWAY_HOSTS = ("paytr.com", "iyzipay.com", "param.com.tr", "sipay.com.tr")
 CHALLENGE_TITLES = ("just a moment", "bir dakika", "lutfen bekleyin", "checking your browser", "attention required",
                     "access denied", "請稍候", "请稍候")
 
@@ -908,6 +909,13 @@ def sanitize_html(content: str, custom_regex: Optional[str] = None) -> str:
     text = re.sub(r"(<input\b[^>]*?\bvalue=)([^\s\"'>][^\s>]*)", r"\1***", text, flags=re.I)
     text = re.sub(r"(<textarea\b[^>]*>)(.*?)(</textarea>)", r"\1***\3", text, flags=re.I | re.S)
     text = redact_credentials(text)
+    text = re.sub(r'(<meta\b[^>]*?\bname=["\']csrf_token["\'][^>]*?\bcontent=["\'])([^"\']*)(["\'])', r"\1***\3",
+                  text, flags=re.I)
+    text = re.sub(r'(<meta\b[^>]*?\bcontent=["\'])([^"\']*)(["\'][^>]*?\bname=["\']csrf_token["\'])', r"\1***\3",
+                  text, flags=re.I)
+    text = re.sub(
+        r'(["\']?(?:csrf_token|paytrTokens|PHPSESSID|cf_clearance|__cf_bm|_cfuvid)["\']?\s*[:=]\s*["\']?)[^"\';,\s}<>]+',
+        r"\1***", text, flags=re.I)
     if isinstance(custom_regex, str) and custom_regex and len(custom_regex) <= 512:
         try:
             compiled = re.compile(custom_regex)
@@ -1502,8 +1510,12 @@ class OyunforShop:
         text = re.sub(r"\s+", " ", text).strip()
         if not text:
             return ""
-        text = re.sub(r'(["\']?(?:token|csrf|paytrTokens|cookie|password|secret)["\']?\s*[:=]\s*["\']?)[^"\',\s}]+',
-                      r"\1***", text, flags=re.I)
+        text = re.sub(
+            r'(["\']?(?:token|csrf|csrf_token|paytrTokens|cookie|phpsessid|cf_clearance|__cf_bm|_cfuvid|'
+            r'session|auth|authorization|bearer|apikey|api_key|password|secret)["\']?\s*[:=]\s*["\']?)[^"\',\s}]+',
+            r"\1***", text, flags=re.I)
+        text = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "***@***", text)
+        text = re.sub(r"\b[A-Za-z0-9_-]{24,}\b", "***", text)
         return mask_card_text(redact_credentials(text))[:70]
 
     def _ensure_desktop_viewport(self):
@@ -1807,8 +1819,49 @@ class OyunforShop:
         return None, None
 
     # ------------------------------------------------------------ 银行卡
+    def _is_card_gateway_url(self, url: Optional[str]) -> bool:
+        """只允许在受信任的 HTTPS 支付网关（或本地回环模拟站点）中检测/填写银行卡信息"""
+        if not url or "\\" in url:
+            return False
+        try:
+            parsed = urlparse(url)
+            port = parsed.port
+        except ValueError:
+            return False
+        if parsed.username is not None or not parsed.hostname:
+            return False
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower()
+        if self.scheme == "http" and self.host in ("127.0.0.1", "localhost", "::1"):
+            if scheme == "http" and host in ("127.0.0.1", "localhost", "::1") and (port or 80) == self.port:
+                return True
+        if scheme != "https" or port not in (None, 443):
+            return False
+        if self.on_site(url):
+            return True
+        allowed = list(CARD_GATEWAY_HOSTS)
+        extra = self.overrides.get("card_hosts")
+        if isinstance(extra, str):
+            extra = [extra]
+        if isinstance(extra, list):
+            for entry in extra:
+                cand = str(entry or "").strip().lower()
+                if re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", cand):
+                    allowed.append(cand)
+        return any(host == d or host.endswith("." + d) for d in allowed)
+
+    def _is_card_gateway_frame(self, frame: Any) -> bool:
+        top_url = str(getattr(self.page, "url", "") or "")
+        if not self._is_card_gateway_url(top_url):
+            return False
+        if frame is None or frame is self.page or frame is getattr(self.page, "main_frame", None):
+            return True
+        frame_url = str(getattr(frame, "url", "") or "")
+        return self._is_card_gateway_url(frame_url)
+
     def card_form_visible(self) -> bool:
-        return any(self._find_input("number", frame) for frame in self._frames())
+        return any(self._is_card_gateway_frame(frame) and bool(self._find_input("number", frame))
+                   for frame in self._frames())
 
     def saved_card_option(self, last4: str = "") -> Tuple[Any, Optional[Dict[str, Any]]]:
         patterns = []
@@ -1819,6 +1872,8 @@ class OyunforShop:
             patterns.append(r"(\*|x|•){4}[ -]?\d{4}\b")
             patterns.append(r"kayitli kart")
         for frame in self._frames():
+            if not self._is_card_gateway_frame(frame):
+                continue
             found = self.find("saved_card", frame=frame, patterns=patterns, maxLen=120,
                               selector="label,input[type=radio],[role=radio],li,div[class*=card i],div[class*=kart i],button,a")
             if found:
@@ -1847,9 +1902,14 @@ class OyunforShop:
     def fill_card(self, card: CardInfo) -> str:
         """选择已保存的卡，或填写卡信息；返回使用方式"""
         try:
+            top_url = str(getattr(self.page, "url", "") or "")
+            if not self._is_card_gateway_url(top_url):
+                raise FlowError("failed", "当前页面不是受信任的 HTTPS 支付网关，已拒绝填写银行卡信息")
             if card.use_saved:
                 frame, found = self.saved_card_option(card.saved_last4)
                 if found:
+                    if not self._is_card_gateway_frame(frame):
+                        raise FlowError("failed", "检测到非授信域名的银行卡表单，已拒绝填写银行卡信息")
                     self.click(found, frame=frame, what=f"已保存的卡（{(found.get('text') or '')[:40]}）")
                     self.card_frame = frame
                     self.pause()
@@ -1857,6 +1917,8 @@ class OyunforShop:
                     # 已保存卡可能还要求 CVV
                     if card.cvv:
                         for f in self._frames():
+                            if not self._is_card_gateway_frame(f):
+                                continue
                             cvv = self._find_input("cvv", f)
                             if cvv:
                                 self._fill(cvv, card.cvv, "CVV", frame=f, secret=True, digits=True)
@@ -1868,11 +1930,16 @@ class OyunforShop:
             if not card.has_manual:
                 raise FlowError("failed", "插件里没有填写完整的卡信息（卡号、有效期、CVV）")
             target = None
+            saw_untrusted = False
             for frame in self._frames():
                 if self._find_input("number", frame):
-                    target = frame
-                    break
+                    if self._is_card_gateway_frame(frame):
+                        target = frame
+                        break
+                    saw_untrusted = True
             if target is None:
+                if saw_untrusted:
+                    raise FlowError("failed", "检测到非授信域名的银行卡表单，已拒绝填写银行卡信息")
                 raise FlowError("failed", "没有找到卡号输入框")
             self.card_frame = target
             number = re.sub(r"\D", "", card.number)
@@ -2026,7 +2093,7 @@ class OyunforShop:
         return best[1], best[2]
 
     def card_form_in(self, frame: Any) -> bool:
-        return bool(self._find_input("number", frame))
+        return self._is_card_gateway_frame(frame) and bool(self._find_input("number", frame))
 
     def _gateway_error(self) -> str:
         """填卡的支付页上显示的错误（卡号错误、被拒等）；卡表单不在了就返回空"""
