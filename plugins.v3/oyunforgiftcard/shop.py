@@ -606,6 +606,8 @@ JS_TOPUP_DIAG = "() => {" + _JS_FOLD + r"""
     return {
         ready: document.readyState || '',
         hasJQ: typeof window.jQuery !== 'undefined',
+        vw: window.innerWidth || 0,
+        vh: window.innerHeight || 0,
         tiles, tilesVis, providers, providersVis, sendBtns, sendBtnsVis, iframes, iframesVis,
         alerts, content,
     };
@@ -1467,6 +1469,7 @@ class OyunforShop:
         if not isinstance(info, dict):
             return ""
         parts = [
+            f"vp={info.get('vw', 0)}x{info.get('vh', 0)}",
             f"ready={info.get('ready') or '?'}",
             f"jQ={1 if info.get('hasJQ') else 0}",
             f"bankaGetir={info.get('tiles', 0)}({info.get('tilesVis', 0)})",
@@ -1503,25 +1506,42 @@ class OyunforShop:
                       r"\1***", text, flags=re.I)
         return mask_card_text(redact_credentials(text))[:70]
 
+    def _ensure_desktop_viewport(self):
+        """确保桌面宽屏视口（>= 1200px，目标 1600×900），避免 Oyunfor 补差额页切到窄屏布局隐藏右侧付款面板"""
+        try:
+            vp = getattr(self.page, "viewport_size", None)
+            width = vp.get("width", 0) if isinstance(vp, dict) else 0
+            if width < 1440 and callable(getattr(self.page, "set_viewport_size", None)):
+                self.page.set_viewport_size({"width": 1600, "height": 900})
+        except Exception:  # noqa
+            pass
+
     def _topup_send_button(self, option_key: str = "", what: str = "", mode: str = "",
                            timeout: float = TOPUP_BUTTON_WAIT) -> Optional[Dict[str, Any]]:
-        """补差额付款页：选了付款方式后选付款渠道（一般只有一个，如 PayTR），返回「Ödeme Yap」按钮"""
+        """补差额付款页：选了付款方式后若「Ödeme Yap」已出现直接返回，否则先点付款渠道（如 PayTR）再返回「Ödeme Yap」"""
         started = time.monotonic()
         state = {"picked": False, "picked_at": 0.0, "retried_provider": False, "retried_option": False}
 
+        def find_send() -> Optional[Dict[str, Any]]:
+            btn = self._visible_marked(OYUNFOR_SEND_BUTTON)
+            if btn and not btn.get("disabled"):
+                return btn
+            return self._find_topup_send_fallback()
+
         def check() -> Optional[Dict[str, Any]]:
             now = time.monotonic()
+            # 桌面宽屏下点完「Kredi Kartı」后 PayTR 常已默认高亮并直接显示「Ödeme Yap」，优先直接返回，避免误点切换
+            send_btn = find_send()
+            if send_btn:
+                return send_btn
             provider = None if state["picked"] else self._visible_marked(OYUNFOR_PROVIDER)
             if provider:
                 self.click(provider, what="付款渠道")
                 state["picked"] = True
                 state["picked_at"] = now
-            btn = self._visible_marked(OYUNFOR_SEND_BUTTON)
-            if btn and not btn.get("disabled"):
-                return btn
-            fallback = self._find_topup_send_fallback()
-            if fallback:
-                return fallback
+                send_btn = find_send()
+                if send_btn:
+                    return send_btn
             if mode == "card" and self.card_form_visible():
                 return {"_direct_card": True}
             if (state["picked"] and not state["retried_provider"]
@@ -1554,6 +1574,7 @@ class OyunforShop:
 
     def _open_topup_via_cart(self) -> float:
         """从购物车页点击网站自己的「Ödeme Yap」(.alisVerisiTamamlaOdemeYap) 进入补差额页（不下单、不付款）"""
+        self._ensure_desktop_viewport()
         if not CART_PATH_RE.search(urlparse(self.page.url or "").path):
             self.goto(self.overrides.get("cart_url") or OYUNFOR_CART_PATH, "购物车")
         button = self.wait_until(lambda: self._visible_marked(OYUNFOR_TOPUP_BUTTON), 10)
@@ -1587,6 +1608,7 @@ class OyunforShop:
                        没有就到购物车点网站自己的按钮（差额由网站算）
         """
         self._topup_via_cart = False
+        self._ensure_desktop_viewport()
         match = TOPUP_PATH_RE.search(self.page.url or "")
         if not match and amount is not None and amount > 0:
             lira, kurus = f"{amount:.2f}".split(".")

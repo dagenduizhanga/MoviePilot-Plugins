@@ -1,6 +1,6 @@
 [project]
 name = "moviepilot-plugin-oyunforgiftcard"
-version = "2.4.1"
+version = "2.4.2"
 description = "Oyunfor 礼品卡购买（MoviePilot V3）"
 requires-python = ">=3.14"
 dependencies = [

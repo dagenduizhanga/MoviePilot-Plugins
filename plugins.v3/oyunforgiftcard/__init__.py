@@ -215,7 +215,7 @@ class OyunforGiftCard(_PluginBase):
     # 插件图标
     plugin_icon = "oyunforgiftcard.png"
     # 插件版本
-    plugin_version = "2.4.1"
+    plugin_version = "2.4.2"
     # 插件作者
     plugin_author = "dagenduizhanga"
     # 作者主页
@@ -1247,6 +1247,11 @@ class OyunforGiftCard(_PluginBase):
                         except Exception:  # noqa
                             pass
             page = context.new_page()
+            try:
+                # 宿主 V3 SDK 启动的浏览器可能使用较窄默认视口（< 1200px），会触发 Oyunfor 补差额页移动端布局隐藏右侧付款区
+                page.set_viewport_size({"width": 1600, "height": 900})
+            except Exception:  # noqa
+                pass
             page.set_default_timeout(30000)
             shop = OyunforShop(context, page, base_url=self._base_url, log=recorder.note, recorder=recorder,
                                overrides=overrides, nav_timeout=self._nav_timeout,

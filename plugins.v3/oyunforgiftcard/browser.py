@@ -94,7 +94,7 @@ def launch_browser(headless: bool = False, proxy: Optional[Dict[str, str]] = Non
     :return: (context, 关闭函数, 引擎说明)
     """
     os.environ.setdefault(NO_FONT_WAIT_ENV, "1")
-    context_kwargs: Dict[str, Any] = {"viewport": {"width": 1366, "height": 900}}
+    context_kwargs: Dict[str, Any] = {"viewport": {"width": 1600, "height": 900}}
     if isinstance(storage_state, dict):
         # 解密后的登录状态直接以内存对象传入，不落明文文件
         context_kwargs["storage_state"] = storage_state
@@ -151,7 +151,7 @@ def launch_browser(headless: bool = False, proxy: Optional[Dict[str, str]] = Non
                 kwargs["proxy"] = proxy
             if launcher is playwright.chromium:
                 kwargs["args"] = ["--disable-blink-features=AutomationControlled", "--no-sandbox",
-                                  "--disable-dev-shm-usage", "--window-size=1366,900"]
+                                  "--disable-dev-shm-usage", "--window-size=1600,900"]
             executable = os.environ.get(EXECUTABLE_ENV)
             if executable:
                 kwargs["executable_path"] = executable
