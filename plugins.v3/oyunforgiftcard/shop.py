@@ -81,8 +81,9 @@ OYUNFOR_TOPUP_BUTTON = ".alisverisTamamlaRealDiv button.alisVerisiTamamlaOdemeYa
 # 补差额付款页：付款方式是 div.bankaGetir 方块（Kredi Kartı / BinancePay / ATM-HAVALE-EFT），
 # 点了以后加载付款渠道 div.listItem（如 PayTR）和「Ödeme Yap」按钮 button.paymentSender（点它才去网关）
 TOPUP_PATH_RE = re.compile(r"/profil/odemeyap/(\d+)/(\d+)", re.I)
-OYUNFOR_PROVIDER = ".listItem"
-OYUNFOR_SEND_BUTTON = "button.paymentSender"
+OYUNFOR_TOPUP_OPTION = "div.bankaGetir, .bankaGetir"
+OYUNFOR_PROVIDER = ".listItem, [data-bankid]:not(.bankaGetir)"
+OYUNFOR_SEND_BUTTON = "button.paymentSender, .paymentSender"
 # 购物车地址：按路径段精确匹配（避免把 /mocanetwork/yemeksepeti 这类当成购物车）
 CART_PATH_RE = re.compile(r"(^|/)(sepet|sepetim|sepetiniz|alisveris-sepeti|cart|basket|shopping-cart)(/|$|\.)", re.I)
 OYUNFOR_CART_PATH = "/sepetim"
@@ -558,6 +559,59 @@ JS_PAGE_SUMMARY = "() => {" + _JS_FOLD + r"""
 }
 """
 
+JS_FIND_TOPUP_SEND = "() => {" + _JS_FOLD + r"""
+    const regs = [/^odeme yap\b/, /^odemeyi tamamla\b/, /^odemeyi onayla\b/, /^guvenli odeme\b/, /^devam et\b/, /^pay\b/];
+    const excl = /(bakiye yukle|kupon|uygula|iptal|vazgec|geri)/;
+    const sel = 'button,input[type=submit],input[type=button],a.btn,a[class*=btn i],[role=button]';
+    let best = null;
+    for (const el of document.querySelectorAll(sel)) {
+        if (!visible(el) || isDisabled(el)) continue;
+        if (el.closest('header,nav,footer,.header-middle,.navigation-menu,.sticky-menu')) continue;
+        const raw = el.innerText || el.value || el.getAttribute('aria-label') || '';
+        const text = label(raw);
+        if (!text || text.length > 40 || excl.test(text)) continue;
+        for (let i = 0; i < regs.length; i++) {
+            if (regs[i].test(text)) {
+                const score = i * 1000 + text.length;
+                if (!best || score < best.score) best = {el, score, text};
+                break;
+            }
+        }
+    }
+    if (!best) return null;
+    return {id: mark(best.el), text: best.text, tag: best.el.tagName.toLowerCase(), disabled: false,
+            href: best.el.getAttribute('href') || ''};
+}
+"""
+
+JS_TOPUP_DIAG = "() => {" + _JS_FOLD + r"""
+    const countSel = sel => {
+        const els = Array.from(document.querySelectorAll(sel));
+        return [els.length, els.filter(visible).length];
+    };
+    const [tiles, tilesVis] = countSel('.bankaGetir');
+    const [providers, providersVis] = countSel('.listItem, [data-bankid]:not(.bankaGetir)');
+    const [sendBtns, sendBtnsVis] = countSel('button.paymentSender, .paymentSender');
+    const [iframes, iframesVis] = countSel('iframe');
+    const alertSel = '.swal2-popup,.sweet-alert,.jconfirm-box,.alert,.toast,[class*=bildirim i],[role=alert],.modal.show,.modal.in';
+    const alerts = [];
+    for (const el of document.querySelectorAll(alertSel)) {
+        if (!visible(el)) continue;
+        const t = (el.innerText || '').replace(/\s+/g, ' ').trim();
+        if (t && alerts.indexOf(t) < 0) alerts.push(t.slice(0, 100));
+        if (alerts.length >= 3) break;
+    }
+    const root = document.querySelector('.bakiyeYukle-content, main, #content, .content');
+    const content = root ? (root.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 140) : '';
+    return {
+        ready: document.readyState || '',
+        hasJQ: typeof window.jQuery !== 'undefined',
+        tiles, tilesVis, providers, providersVis, sendBtns, sendBtnsVis, iframes, iframesVis,
+        alerts, content,
+    };
+}
+"""
+
 JS_CAPTCHA = r"""
 () => !!document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="challenges.cloudflare.com"], .g-recaptcha, .h-captcha, .cf-turnstile')
 """
@@ -887,6 +941,9 @@ class OyunforShop:
         # 填过卡信息的 frame 与输入框（截图时遮挡）
         self.card_frame: Any = None
         self.card_masks: List[Any] = []
+        # 补差额页打开方式与金额（直接打开未加载渠道时，可安全回退到购物车点击「Ödeme Yap」重进一次）
+        self._topup_via_cart: bool = False
+        self._topup_amount: Optional[float] = None
 
     # ------------------------------------------------------------ 基础
     def note(self, text: str):
@@ -1370,18 +1427,118 @@ class OyunforShop:
             return None
         return None
 
-    def _topup_send_button(self) -> Optional[Dict[str, Any]]:
+    def _find_topup_option(self, key: str) -> Optional[Dict[str, Any]]:
+        """补差额页优先点 div.bankaGetir 付款方式方块，找不到再退回通用选择器"""
+        return (self.find(key, maxLen=80, selector=OYUNFOR_TOPUP_OPTION, exclude=PAYMENT_EXCLUDE)
+                or self.find(key, maxLen=80, selector=OPTION_SELECTOR, exclude=PAYMENT_EXCLUDE))
+
+    def _describe_marked(self, found: Optional[Dict[str, Any]]) -> str:
+        if not found or not found.get("id"):
+            return ""
+        try:
+            info = self.page.evaluate(r"""id => {
+                const el = document.querySelector('[data-mpx="' + id + '"]');
+                if (!el) return '';
+                const cls = (typeof el.className === 'string' ? el.className : '').trim().split(/\s+/).filter(Boolean).slice(0, 4).join('.');
+                const attrs = [];
+                for (const name of ['data-id', 'data-durum', 'data-bankid', 'data-type']) {
+                    const v = el.getAttribute(name);
+                    if (v) attrs.push(name + '=' + v);
+                }
+                return el.tagName.toLowerCase() + (cls ? '.' + cls : '') + (attrs.length ? '[' + attrs.join(' ') + ']' : '');
+            }""", found["id"])
+            return str(info or "")[:80]
+        except Exception:  # noqa
+            return ""
+
+    def _find_topup_send_fallback(self) -> Optional[Dict[str, Any]]:
+        """若网站改了 button.paymentSender 类名，在页面主体里兜底找可见且可用的「Ödeme Yap」按钮"""
+        try:
+            found = self.page.evaluate(JS_FIND_TOPUP_SEND)
+            return found if isinstance(found, dict) and found.get("id") else None
+        except Exception:  # noqa
+            return None
+
+    def _topup_dom_diagnostics(self) -> str:
+        try:
+            info = self.page.evaluate(JS_TOPUP_DIAG) or {}
+        except Exception:  # noqa
+            return ""
+        if not isinstance(info, dict):
+            return ""
+        parts = [
+            f"ready={info.get('ready') or '?'}",
+            f"jQ={1 if info.get('hasJQ') else 0}",
+            f"bankaGetir={info.get('tiles', 0)}({info.get('tilesVis', 0)})",
+            f"listItem={info.get('providers', 0)}({info.get('providersVis', 0)})",
+            f"paymentSender={info.get('sendBtns', 0)}({info.get('sendBtnsVis', 0)})",
+        ]
+        if info.get("iframes"):
+            parts.append(f"iframe={info.get('iframes')}({info.get('iframesVis', 0)})")
+        alerts = [mask_card_text(redact_credentials(str(a))) for a in (info.get("alerts") or []) if a]
+        if alerts:
+            parts.append("提示=" + " / ".join(alerts)[:100])
+        content = mask_card_text(redact_credentials(str(info.get("content") or "")))
+        if content:
+            parts.append(f"内容={content[:80]}")
+        return "，".join(parts)
+
+    @staticmethod
+    def _peek_response_snippet(resp: Any) -> str:
+        """在事件回调外读取极短、已脱敏的接口返回摘要（仅用于排查）"""
+        try:
+            ctype = str((getattr(resp, "headers", None) or {}).get("content-type") or "").lower()
+            if ctype and not any(k in ctype for k in ("json", "text", "html", "javascript")):
+                return ""
+            raw = resp.text()
+        except Exception:  # noqa
+            return ""
+        if not raw:
+            return ""
+        text = re.sub(r"<[^>]+>", " ", raw)
+        text = re.sub(r"\s+", " ", text).strip()
+        if not text:
+            return ""
+        text = re.sub(r'(["\']?(?:token|csrf|paytrTokens|cookie|password|secret)["\']?\s*[:=]\s*["\']?)[^"\',\s}]+',
+                      r"\1***", text, flags=re.I)
+        return mask_card_text(redact_credentials(text))[:70]
+
+    def _topup_send_button(self, option_key: str = "", what: str = "", mode: str = "",
+                           timeout: float = TOPUP_BUTTON_WAIT) -> Optional[Dict[str, Any]]:
         """补差额付款页：选了付款方式后选付款渠道（一般只有一个，如 PayTR），返回「Ödeme Yap」按钮"""
-        state = {"picked": False}
+        started = time.monotonic()
+        state = {"picked": False, "picked_at": 0.0, "retried_provider": False, "retried_option": False}
 
         def check() -> Optional[Dict[str, Any]]:
+            now = time.monotonic()
             provider = None if state["picked"] else self._visible_marked(OYUNFOR_PROVIDER)
             if provider:
                 self.click(provider, what="付款渠道")
                 state["picked"] = True
-            return self._visible_marked(OYUNFOR_SEND_BUTTON)
+                state["picked_at"] = now
+            btn = self._visible_marked(OYUNFOR_SEND_BUTTON)
+            if btn and not btn.get("disabled"):
+                return btn
+            fallback = self._find_topup_send_fallback()
+            if fallback:
+                return fallback
+            if mode == "card" and self.card_form_visible():
+                return {"_direct_card": True}
+            if (state["picked"] and not state["retried_provider"]
+                    and now - state["picked_at"] >= 3.0 * self.wait_scale):
+                state["retried_provider"] = True
+                again_provider = self._visible_marked(OYUNFOR_PROVIDER)
+                if again_provider:
+                    self.click(again_provider, what="付款渠道（重试）")
+            if (not state["picked"] and option_key and not state["retried_option"]
+                    and now - started >= 3.5 * self.wait_scale):
+                state["retried_option"] = True
+                again_option = self._find_topup_option(option_key)
+                if again_option:
+                    self.click(again_option, what=f"{what or option_key}（重试）")
+            return None
 
-        return self.wait_until(check, TOPUP_BUTTON_WAIT)
+        return self.wait_until(check, timeout)
 
     def _looks_like_checkout(self) -> bool:
         return any(self.find(key, maxLen=80, selector=OPTION_SELECTOR, exclude=PAYMENT_EXCLUDE)
@@ -1395,63 +1552,201 @@ class OyunforShop:
             return "topup"
         return None
 
+    def _open_topup_via_cart(self) -> float:
+        """从购物车页点击网站自己的「Ödeme Yap」(.alisVerisiTamamlaOdemeYap) 进入补差额页（不下单、不付款）"""
+        if not CART_PATH_RE.search(urlparse(self.page.url or "").path):
+            self.goto(self.overrides.get("cart_url") or OYUNFOR_CART_PATH, "购物车")
+        button = self.wait_until(lambda: self._visible_marked(OYUNFOR_TOPUP_BUTTON), 10)
+        if not button:
+            if self._visible_marked(OYUNFOR_ORDER_BUTTON):
+                raise FlowError("failed", "购物车按钮变成了「Alışverişi Tamamla」（余额已经够付），已停止，请重新购买")
+            self.snap("no-topup-button")
+            raise FlowError("failed", "购物车上没有找到「Ödeme Yap」按钮。" + self.page_summary())
+        self.snap("cart")
+        if not self.click(button, what=f"去补差额付款页（{button.get('text')}）"):
+            raise FlowError("failed", f"点击「{button.get('text')}」失败。" + self.page_summary())
+        try:
+            self.page.wait_for_url(TOPUP_PATH_RE, timeout=15000)
+        except Exception:  # noqa
+            pass
+        self.settle(8)
+        match = TOPUP_PATH_RE.search(self.page.url or "")
+        if not match:
+            self.snap("no-topup-page")
+            raise FlowError("failed", "点了「Ödeme Yap」后没有进入补差额付款页。" + self.page_summary())
+        self._topup_via_cart = True
+        self.wait_until(self._looks_like_checkout, TOPUP_BUTTON_WAIT)
+        amount = float(f"{int(match.group(1))}.{match.group(2)[:2].ljust(2, '0')}")
+        self._topup_amount = amount
+        return amount
+
     def open_topup(self, amount: Optional[float] = None) -> float:
         """
         进补差额付款页（/profil/odemeyap/<TL>/<kuruş>），返回要付的金额。这一步不下单、不付款。
         :param amount: 已经算好的差额（和网站「Ödeme Yap」按钮的脚本一样：应付 - 余额），直接打开；
                        没有就到购物车点网站自己的按钮（差额由网站算）
         """
+        self._topup_via_cart = False
         match = TOPUP_PATH_RE.search(self.page.url or "")
         if not match and amount is not None and amount > 0:
             lira, kurus = f"{amount:.2f}".split(".")
-            self.goto(f"/profil/odemeyap/{int(lira)}/{kurus}", "补差额付款页", wait_load=False)
+            # 等页面 load（上限 PAGE_LOAD_MAX 秒），避免 defer / 付款页脚本未绑定就点击
+            self.goto(f"/profil/odemeyap/{int(lira)}/{kurus}", "补差额付款页", wait_load=True)
+            self.settle(3, idle_max=1.5)
             match = TOPUP_PATH_RE.search(self.page.url or "")
             if not match:
                 self.note(f"直接打开补差额页被跳到了 {(self.page.url or '')[:80]}，改为到购物车点「Ödeme Yap」")
         if not match:
-            if not CART_PATH_RE.search(urlparse(self.page.url or "").path):
-                self.goto(self.overrides.get("cart_url") or OYUNFOR_CART_PATH, "购物车")
-            button = self.wait_until(lambda: self._visible_marked(OYUNFOR_TOPUP_BUTTON), 10)
-            if not button:
-                if self._visible_marked(OYUNFOR_ORDER_BUTTON):
-                    raise FlowError("failed", "购物车按钮变成了「Alışverişi Tamamla」（余额已经够付），已停止，请重新购买")
-                self.snap("no-topup-button")
-                raise FlowError("failed", "购物车上没有找到「Ödeme Yap」按钮。" + self.page_summary())
-            self.snap("cart")
-            if not self.click(button, what=f"去补差额付款页（{button.get('text')}）"):
-                raise FlowError("failed", f"点击「{button.get('text')}」失败。" + self.page_summary())
-            try:
-                self.page.wait_for_url(TOPUP_PATH_RE, timeout=15000)
-            except Exception:  # noqa
-                pass
-            self.settle(8)
-            match = TOPUP_PATH_RE.search(self.page.url or "")
-            if not match:
-                self.snap("no-topup-page")
-                raise FlowError("failed", "点了「Ödeme Yap」后没有进入补差额付款页。" + self.page_summary())
+            return self._open_topup_via_cart()
         # 付款方式方块可能晚一点才出来
         self.wait_until(self._looks_like_checkout, TOPUP_BUTTON_WAIT)
-        return float(f"{int(match.group(1))}.{match.group(2)[:2].ljust(2, '0')}")
+        parsed = float(f"{int(match.group(1))}.{match.group(2)[:2].ljust(2, '0')}")
+        self._topup_amount = parsed
+        return parsed
+
+    def _attempt_select_payment(self, mode: str, wait_timeout: float) -> Tuple[str, Optional[Dict[str, Any]], bool, str]:
+        """尝试在当前补差额页选中付款方式并拿到「Ödeme Yap」按钮，同时收集脱敏的网络/脚本诊断。"""
+        key = {"card": "pay_card", "binance": "pay_binance"}.get(mode, "pay_card")
+        what = PAY_MODE_TEXT.get(mode, mode)
+        found = self._find_topup_option(key)
+        if not found:
+            self.snap("payment-options")
+            raise FlowError("failed", f"补差额付款页没有找到「{what}」选项。" + self.page_summary())
+        text = found.get("text") or ""
+        clicked_desc = self._describe_marked(found)
+        captured_resps: List[Tuple[str, str, int, str, Any]] = []
+        failed_reqs: List[str] = []
+        page_errors: List[str] = []
+        console_errors: List[str] = []
+        static_ext = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".woff", ".woff2", ".ttf", ".css", ".ico")
+
+        def on_response(resp: Any):
+            try:
+                if len(captured_resps) >= 15:
+                    return
+                url = str(getattr(resp, "url", "") or "")
+                parsed = urlparse(url)
+                path = parsed.path or "/"
+                low_path = path.lower()
+                if any(low_path.endswith(ext) for ext in static_ext):
+                    return
+                req = getattr(resp, "request", None)
+                method = str(getattr(req, "method", "GET") or "GET")
+                rtype = str(getattr(req, "resource_type", "") or "")
+                status = int(getattr(resp, "status", 0) or 0)
+                interesting = (rtype in ("xhr", "fetch") or status >= 400
+                               or any(k in low_path for k in ("payment", "banka", "odeme", "bakiye", "paytr", "binance")))
+                if interesting and (self.on_site(url) or status >= 400):
+                    captured_resps.append((method, path, status, rtype, resp))
+            except Exception:  # noqa
+                pass
+
+        def on_requestfailed(req: Any):
+            try:
+                if len(failed_reqs) >= 6:
+                    return
+                url = str(getattr(req, "url", "") or "")
+                if not self.on_site(url):
+                    return
+                path = urlparse(url).path or "/"
+                if any(path.lower().endswith(ext) for ext in static_ext):
+                    return
+                method = str(getattr(req, "method", "GET") or "GET")
+                failure = redact_credentials(str(getattr(req, "failure", "") or ""))[:40]
+                failed_reqs.append(f"FAIL {method} {path}({failure})")
+            except Exception:  # noqa
+                pass
+
+        def on_pageerror(err: Any):
+            if len(page_errors) < 4:
+                page_errors.append(redact_credentials(str(err))[:90])
+
+        def on_console(msg: Any):
+            try:
+                if len(console_errors) < 4 and getattr(msg, "type", "") == "error":
+                    console_errors.append(redact_credentials(str(getattr(msg, "text", "") or ""))[:90])
+            except Exception:  # noqa
+                pass
+
+        listeners = (
+            ("response", on_response),
+            ("requestfailed", on_requestfailed),
+            ("pageerror", on_pageerror),
+            ("console", on_console),
+        )
+        attached = []
+        on_fn = getattr(self.page, "on", None)
+        if callable(on_fn):
+            for event, handler in listeners:
+                try:
+                    on_fn(event, handler)
+                    attached.append((event, handler))
+                except Exception:  # noqa
+                    pass
+        try:
+            self.click(found, what=f"{what}（{text}）" + (f" [{clicked_desc}]" if clicked_desc else ""))
+            button = self._topup_send_button(option_key=key, what=what, mode=mode, timeout=wait_timeout)
+        finally:
+            rem_fn = getattr(self.page, "remove_listener", None)
+            if callable(rem_fn):
+                for event, handler in attached:
+                    try:
+                        rem_fn(event, handler)
+                    except Exception:  # noqa
+                        pass
+
+        if button:
+            if button.get("_direct_card"):
+                return text, None, True, ""
+            return text, button, True, ""
+
+        diag_parts = []
+        if clicked_desc:
+            diag_parts.append(f"元素={clicked_desc}")
+        dom_diag = self._topup_dom_diagnostics()
+        if dom_diag:
+            diag_parts.append(dom_diag)
+        req_summaries = []
+        for method, path, status, _rtype, resp in captured_resps[-6:]:
+            item = f"{method} {path}->{status}"
+            if status >= 400 or any(k in path.lower() for k in ("payment", "banka", "odeme", "bakiye")):
+                snippet = self._peek_response_snippet(resp)
+                if snippet:
+                    item += f"({snippet})"
+            if item not in req_summaries:
+                req_summaries.append(item)
+        for item in failed_reqs[:3]:
+            if item not in req_summaries:
+                req_summaries.append(item)
+        diag_parts.append("接口=" + ("; ".join(req_summaries[:4]) if req_summaries else "无"))
+        errs = list(dict.fromkeys(page_errors[:3] + console_errors[:3]))[:2]
+        if errs:
+            diag_parts.append("脚本错误=" + "; ".join(errs))
+        return text, None, False, "；".join(diag_parts)
 
     def select_payment(self, mode: str) -> Tuple[str, Optional[Dict[str, Any]]]:
         """
         补差额付款页上选付款方式（div.bankaGetir：Kredi Kartı / BinancePay），再选付款渠道，
         返回 (选项文字, 「Ödeme Yap」按钮)。按钮这里不点（点了才去 PayTR / 币安）。
         """
-        key = {"card": "pay_card", "binance": "pay_binance"}.get(mode, "pay_card")
-        what = PAY_MODE_TEXT.get(mode, mode)
-        found = self.find(key, maxLen=80, selector=OPTION_SELECTOR, exclude=PAYMENT_EXCLUDE)
-        if not found:
-            self.snap("payment-options")
-            raise FlowError("failed", f"补差额付款页没有找到「{what}」选项。" + self.page_summary())
-        text = found.get("text") or ""
-        self.click(found, what=f"{what}（{text}）")
-        # 不干等「网络空闲」：直接轮询付款渠道和「Ödeme Yap」按钮
-        button = self._topup_send_button()
-        if not button:
-            self.snap("payment-options")
-            raise FlowError("failed", f"选了「{text}」以后没有出现「Ödeme Yap」按钮。" + self.page_summary())
-        return text, button
+        can_fallback = (not self._topup_via_cart and bool(TOPUP_PATH_RE.search(self.page.url or "")))
+        first_wait = 12.0 if can_fallback else TOPUP_BUTTON_WAIT
+        text, button, ok, diag = self._attempt_select_payment(mode, first_wait)
+        if ok:
+            return text, button
+        if can_fallback:
+            self.note(f"直接打开补差额页未加载付款渠道（{diag[:240]}），改从购物车点击「Ödeme Yap」重进一次")
+            prev_amount = self._topup_amount
+            retry_amount = self._open_topup_via_cart()
+            if prev_amount is not None and abs(retry_amount - prev_amount) > 0.001:
+                raise FlowError("failed", f"从购物车进入补差额页金额变为 {retry_amount:.2f} TL（原 {prev_amount:.2f} TL），已停止")
+            text, button, ok, diag = self._attempt_select_payment(mode, 12.0)
+            if ok:
+                return text, button
+        self.snap("payment-options")
+        self.note(f"补差额页诊断：{diag}")
+        brief_diag = f" 诊断：{diag[:320]}。" if diag else ""
+        raise FlowError("failed", f"选了「{text}」以后没有出现「Ödeme Yap」按钮。{brief_diag}" + self.page_summary())
 
     def tick_agreements(self) -> int:
         """勾选「已阅读并同意销售协议」等必选复选框"""
