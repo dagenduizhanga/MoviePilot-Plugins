@@ -215,7 +215,7 @@ class OyunforGiftCard(_PluginBase):
     # 插件图标
     plugin_icon = "oyunforgiftcard.png"
     # 插件版本
-    plugin_version = "2.4.6"
+    plugin_version = "2.4.7"
     # 插件作者
     plugin_author = "dagenduizhanga"
     # 作者主页
@@ -661,7 +661,7 @@ class OyunforGiftCard(_PluginBase):
                      "确认后页面通常会自动继续；如果页面没有自动跳转，可点击下方「✅ 已在 App 确认」。",
                      f"如果页面改成了输入验证码，也可以{how}。"]
             buttons = [[{"text": "✅ 已在 App 确认", "callback_data": f"[PLUGIN]{plugin_id}|approved"}],
-                       [resend, cancel]]
+                       [cancel]]
         else:
             title = "【Oyunfor 付款验证】需要输入验证码"
             lines = ["银行会把验证码发到你的手机（短信 / App 里显示）。",
@@ -1134,8 +1134,12 @@ class OyunforGiftCard(_PluginBase):
             if self._has_target(job.reply) and self._actor(job.reply) != self._actor(reply):
                 return False, "已有任务在进行中，请稍后再试"
             elapsed = int(time.monotonic() - job.started)
-            stage = {"binance": "等你用币安付款", "login": "等待登录验证码", "otp": "等待银行卡验证"}.get(
-                job.waiting, job.stage)
+            stage = {
+                "binance": "等你用币安付款",
+                "login": "等待登录验证码",
+                "otp": "等待银行卡验证",
+                "app": "等待在银行 App 确认",
+            }.get(job.waiting, job.stage)
             return True, f"任务进行中（{elapsed} 秒）\n{stage}"
         warm = self._warm
         if warm is not None and warm.state == "starting":
@@ -2300,7 +2304,8 @@ class OyunforGiftCard(_PluginBase):
                     {"component": "VCol", "props": {"cols": 12}, "content": [
                         {"component": "VAlert", "props": {
                             "type": "info", "variant": "tonal", "density": "compact",
-                            "text": "银行卡信息在上面的「安全录入」里填写（加密保存）。需要验证时会推送消息告诉你是"
+                            "text": "已在 Oyunfor / PayTR 保存过默认银行卡的可直接使用，无需在插件中填卡；"
+                                    "未保存卡时再在上方「安全录入」里加密填写。需要验证时会推送消息告诉你是"
                                     "「在 App 里确认」还是「回复验证码」。"}}]},
                 ]},
                 {"component": "VExpansionPanels", "props": {"variant": "accordion", "class": "mt-2"}, "content": [
@@ -2370,8 +2375,12 @@ class OyunforGiftCard(_PluginBase):
                                                                 "title": "等待你用币安付款", "text": text}})
                 blocks += self._image_block(job.qr_path, "付款二维码", open_panel=True)
             elif job.waiting:
-                text = (f"登录需要验证码（通常在邮箱里），发送 {self._cmd('code')} 验证码。" if job.waiting == "login"
-                        else f"付款需要验证码：发送 {self._cmd('code')} 验证码。只在 App 里确认的，确认后页面会自动继续。")
+                if job.waiting == "login":
+                    text = f"登录需要验证码（通常在邮箱里），发送 {self._cmd('code')} 验证码。"
+                elif job.waiting == "app":
+                    text = f"请在手机银行 App 中点击确认这笔交易；确认后页面会自动继续，也可发送 {self._cmd('code')}。"
+                else:
+                    text = f"付款需要验证码：发送 {self._cmd('code')} 验证码。只在 App 里确认的，确认后页面会自动继续。"
                 blocks.append({"component": "VAlert", "props": {"type": "warning", "variant": "tonal", "class": "mb-3",
                                                                 "title": "等待你完成验证", "text": text}})
             blocks.append({"component": "VAlert", "props": {

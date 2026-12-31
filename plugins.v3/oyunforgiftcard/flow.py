@@ -27,9 +27,9 @@ from .shop import (CATEGORY_PATH, GATEWAY_WAIT, OUT_CANCELLED, OUT_FAILED, OUT_S
 
 # 银行卡 / 币安补差额付款成功后，最多等多久让 Oyunfor 完成订单（秒）
 FINALIZE_WAIT = 90
-FINALIZE_INTERVAL = 4
+FINALIZE_INTERVAL = 3.0
 # 下单后在已购商品页上找新兑换码：每次之间等几秒
-CODE_POLL_DELAYS = (0, 1, 3, 6)
+CODE_POLL_DELAYS = (0, 0.5, 1.5, 3, 5)
 # 购物车总额与「单价 × 数量」允许的误差（TL）
 TOTAL_TOLERANCE = 1.0
 # 预热只读购物车。非空、太旧或登录状态不明的快照不能用于复用商品或清空购物车。
@@ -817,7 +817,7 @@ class _Run:
         start = time.monotonic()
         deadline = start + FINALIZE_WAIT
         last_heartbeat = start
-        interval = 1
+        interval = 0.5
         while True:
             self.check_cancelled()
             try:

@@ -1866,15 +1866,16 @@ class OyunforShop:
     def saved_card_option(self, last4: str = "") -> Tuple[Any, Optional[Dict[str, Any]]]:
         patterns = []
         if last4:
-            patterns.append(rf"(\*|x|•|\.){{2,}}[ -]?{re.escape(last4)}\b")
+            patterns.append(rf"(\*|x|•|\.){{2,}}[\s-]?{re.escape(last4)}\b")
             patterns.append(rf"\b{re.escape(last4)}\b.*(kart|card)")
         else:
-            patterns.append(r"(\*|x|•){4}[ -]?\d{4}\b")
+            patterns.append(r"(\*|x|•|\.){2,}[\s-]?\d{4}\b")
             patterns.append(r"kayitli kart")
         for frame in self._frames():
             if not self._is_card_gateway_frame(frame):
                 continue
             found = self.find("saved_card", frame=frame, patterns=patterns, maxLen=120,
+                              exclude=[r"^kayitli kartlarim$", r"^tum kayitli kartlarim$", r"yeni kart", r"baska kart"],
                               selector="label,input[type=radio],[role=radio],li,div[class*=card i],div[class*=kart i],button,a")
             if found:
                 return frame, found
@@ -1887,7 +1888,28 @@ class OyunforShop:
             state = target.evaluate(r"""id => {
                 const el = document.querySelector('[data-mpx="' + id + '"]');
                 if (!el) return 'missing';
-                const radio = el.matches('[role=radio],input[type=radio]') ? el : el.querySelector('[role=radio],input[type=radio]');
+                const radioOf = node => {
+                    if (!node) return null;
+                    if (node.matches('[role=radio],input[type=radio]')) return node;
+                    const inside = node.querySelector('[role=radio],input[type=radio]');
+                    if (inside) return inside;
+                    if (node.tagName === 'LABEL' && node.htmlFor) {
+                        const byId = document.getElementById(node.htmlFor);
+                        if (byId && byId.matches('[role=radio],input[type=radio]')) return byId;
+                    }
+                    return null;
+                };
+                let radio = radioOf(el);
+                if (!radio) {
+                    let p = el.parentElement;
+                    for (let d = 0; d < 4 && p; d++, p = p.parentElement) {
+                        if (/^(BODY|HTML|FORM|MAIN)$/.test(p.tagName)) break;
+                        if (p.querySelectorAll('[role=radio],input[type=radio]').length === 1) {
+                            radio = radioOf(p);
+                            if (radio) break;
+                        }
+                    }
+                }
                 if (!radio) return 'none';
                 if (radio.checked || radio.getAttribute('aria-checked') === 'true' || radio.getAttribute('data-state') === 'checked') return 'checked';
                 radio.click();
@@ -1910,7 +1932,7 @@ class OyunforShop:
                 if found:
                     if not self._is_card_gateway_frame(frame):
                         raise FlowError("failed", "检测到非授信域名的银行卡表单，已拒绝填写银行卡信息")
-                    self.click(found, frame=frame, what=f"已保存的卡（{(found.get('text') or '')[:40]}）")
+                    self.click(found, frame=frame, what="已保存的卡")
                     self.card_frame = frame
                     self.pause()
                     self._ensure_radio_checked(found, frame)
@@ -2234,7 +2256,7 @@ class OyunforShop:
             verify = self._verify_frame_state(ignore=baseline.get("otp"))
             if verify:
                 vframe, vstate = verify
-                kind = "otp"
+                kind = "app" if (vstate.get("appText") and not vstate.get("otp")) else "otp"
                 if not vstate.get("otp") and not requested_code:
                     # 有的银行要先点「发送验证码」，输入框才出现
                     request_btn = self.find("otp_request", frame=vframe, maxLen=30, selector=BUTTON_SELECTOR)
@@ -2244,9 +2266,10 @@ class OyunforShop:
                 if verify_started is None:
                     verify_started = time.time()
                     deadline = verify_started + verify_timeout + settle_timeout
-                if kind != verify_notified_kind:
+                should_notify = (not verify_notified_kind) or (verify_notified_kind == "app" and kind == "otp")
+                if should_notify:
                     verify_notified_kind = kind
-                    verification = verification or kind
+                    verification = kind
                     shot = self.snap(f"verify-{kind}")
                     self.note(f"需要验证（{kind}）")
                     snippet = mask_card_text(vstate.get("focus") or vstate.get("snippet", ""))
@@ -2291,9 +2314,9 @@ class OyunforShop:
                         if not interaction.cancelled():
                             self.click(found, what=f"确认对话框（{found.get('text')}）", once=True)
             try:
-                self.page.wait_for_timeout(1000)
+                self.page.wait_for_timeout(500)
             except Exception:  # noqa
-                time.sleep(1)
+                time.sleep(0.5)
 
     def _submit_otp(self, frame: Any, otp: Dict[str, Any], code: str):
         locator = frame.locator(f'[data-mpx="{otp["id"]}"]').first
