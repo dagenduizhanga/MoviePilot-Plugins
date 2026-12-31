@@ -616,6 +616,16 @@ JS_LIST_SAVED_CARDS = "() => {" + _JS_FOLD + r"""
             const src = (img.getAttribute('src') || '').split('?')[0].split('/').pop() || '';
             parts.push(alt, title, src.replace(/\.[a-z0-9]{2,5}$/i, '').replace(/[_-]+/g, ' '));
         }
+        let hasMcRed = false, hasMcOrange = false;
+        for (const svg of el.querySelectorAll('svg')) {
+            parts.push(svg.getAttribute('aria-label') || '', svg.getAttribute('title') || '',
+                svg.id || '', typeof svg.className === 'string' ? svg.className : (svg.className && svg.className.baseVal) || '');
+            const t = svg.querySelector('title');
+            if (t) parts.push(t.textContent || '');
+            const markup = (svg.innerHTML || '').toLowerCase();
+            if (/#eb001b|#e4001b|#ff0000/.test(markup)) hasMcRed = true;
+            if (/#f79e1b|#ff5f00|#f79f1a/.test(markup)) hasMcOrange = true;
+        }
         const hay = fold(parts.join(' '));
         const brands = [
             [/ziraat/, 'Ziraat'], [/garanti/, 'Garanti'], [/akbank/, 'Akbank'],
@@ -633,6 +643,7 @@ JS_LIST_SAVED_CARDS = "() => {" + _JS_FOLD + r"""
         for (const [re, name] of brands) {
             if (re.test(hay)) return name;
         }
+        if (hasMcRed && hasMcOrange) return 'Mastercard';
         return '';
     };
     const isRowVisible = el => {
@@ -650,6 +661,28 @@ JS_LIST_SAVED_CARDS = "() => {" + _JS_FOLD + r"""
         }
         return el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '';
     };
+    const safeClickTarget = (row, textEl, radio) => {
+        if (radio && visible(radio)) return radio;
+        if (row.tagName === 'LABEL' && !row.querySelector('button:not([role=radio])')) return row;
+        if (textEl && visible(textEl) && !textEl.querySelector('button:not([role=radio])')) return textEl;
+        return row;
+    };
+    // PayTR 2026 展开「Tüm Kayıtlı Kartlarım」下拉列表时，顶部预览框仍会重复显示当前卡：用标题坐标过滤顶部重复框
+    let allHeaderRect = null;
+    let allHeaderArea = Infinity;
+    for (const el of document.querySelectorAll('div,p,span,h1,h2,h3,h4,h5,h6,label')) {
+        if (!visible(el)) continue;
+        const f = fold(el.innerText || '');
+        if (!f || f.length > 36) continue;
+        if (/^(tum kayitli kartlarim|all saved cards|saved cards)\b/.test(f)) {
+            const r = el.getBoundingClientRect();
+            const area = r.width * r.height;
+            if (area > 0 && area < allHeaderArea) {
+                allHeaderArea = area;
+                allHeaderRect = r;
+            }
+        }
+    }
     const candidates = [];
     for (const el of document.querySelectorAll('label,[role=radio],input[type=radio],li,tr,button,a,div,span')) {
         if (!isRowVisible(el)) continue;
@@ -660,15 +693,16 @@ JS_LIST_SAVED_CARDS = "() => {" + _JS_FOLD + r"""
         if (el.querySelectorAll('[role=radio],input[type=radio]').length > 1) continue;
         let row = el;
         let p = row.parentElement;
-        for (let depth = 0; depth < 4 && p; depth++, p = p.parentElement) {
+        for (let depth = 0; depth < 6 && p; depth++, p = p.parentElement) {
             if (/^(BODY|HTML|FORM|MAIN)$/.test(p.tagName) || !visible(p)) break;
             if (row.matches('label,button,a,[role=radio]')) break;
             const pText = p.innerText || '';
             if (pText.length > 260 || extractMasks(pText).length !== 1) break;
+            if (/yeni kartla odeme|tum kayitli kartlarim/.test(fold(pText))) break;
             if (p.querySelectorAll('[role=radio],input[type=radio]').length > 1) break;
             if (p.matches('label,button,a,li,tr,[role=radio]')
                     || (!!findRadio(p) && !findRadio(row))
-                    || (!!p.querySelector('img') && !row.querySelector('img'))) {
+                    || (!!p.querySelector('img,svg') && !row.querySelector('img,svg'))) {
                 row = p;
             }
         }
@@ -677,9 +711,9 @@ JS_LIST_SAVED_CARDS = "() => {" + _JS_FOLD + r"""
         if (isDisabled(row) || (r && isDisabled(r))) continue;
         const interactive = row.matches('label,button,a,li,tr,[role=radio],input[type=radio]');
         const score = (r ? 100 : 0) + (interactive ? 20 : 0) - Math.min(finalRaw.length, 260) * 0.05;
-        candidates.push({row, last4: masks[0], raw: finalRaw, hasRadio: !!r, checked: radioChecked(r), score});
+        candidates.push({row, textEl: el, last4: masks[0], raw: finalRaw, hasRadio: !!r, checked: radioChecked(r), score});
     }
-    const kept = [];
+    let kept = [];
     for (const cand of candidates) {
         let merged = false;
         for (let i = 0; i < kept.length; i++) {
@@ -692,13 +726,102 @@ JS_LIST_SAVED_CARDS = "() => {" + _JS_FOLD + r"""
         }
         if (!merged) kept.push(cand);
     }
-    return kept.map(c => ({
-        id: mark(c.row),
-        last4: c.last4,
-        brand: detectBrand(c.row, c.raw),
-        hasRadio: c.hasRadio,
-        checked: c.checked,
-    }));
+    if (allHeaderRect) {
+        const below = kept.filter(c => {
+            const cr = c.row.getBoundingClientRect();
+            return cr.top >= allHeaderRect.top - 4;
+        });
+        if (below.length >= 1) kept = below;
+    }
+    return kept.map(c => {
+        const r = findRadio(c.row);
+        const clickEl = safeClickTarget(c.row, c.textEl, r);
+        return {
+            id: mark(c.row),
+            clickId: mark(clickEl),
+            last4: c.last4,
+            brand: detectBrand(c.row, c.raw),
+            hasRadio: c.hasRadio,
+            checked: c.checked,
+        };
+    });
+}
+"""
+
+JS_SAVED_CARDS_EXPANDED = "() => {" + _JS_FOLD + r"""
+    for (const el of document.querySelectorAll('div,p,span,h1,h2,h3,h4,h5,h6,label')) {
+        if (!visible(el)) continue;
+        const f = fold(el.innerText || '');
+        if (f && f.length <= 36 && /^(tum kayitli kartlarim|all saved cards)\b/.test(f)) return true;
+    }
+    return false;
+}
+"""
+
+JS_FIND_SAVED_CARDS_TOGGLE = "([cardId]) => {" + _JS_FOLD + r"""
+    const maskRe = /(?:[*•·]{2,}|(?:\b|\d)x{2,}|\.{2,})[\s-]*(\d{4})(?!\d)/g;
+    const countMasks = s => {
+        const t = fold(s);
+        let n = 0;
+        maskRe.lastIndex = 0;
+        while (maskRe.exec(t) !== null) n++;
+        return n;
+    };
+    const cardEl = document.querySelector('[data-mpx="' + cardId + '"]');
+    if (!cardEl || !visible(cardEl)) return null;
+    const cardRect = cardEl.getBoundingClientRect();
+    let container = cardEl;
+    let p = cardEl.parentElement;
+    for (let d = 0; d < 4 && p; d++, p = p.parentElement) {
+        if (/^(BODY|HTML|FORM|MAIN)$/.test(p.tagName) || !visible(p)) break;
+        const pt = fold(p.innerText || '');
+        if (pt.length > 320 || /yeni kartla odeme|odeme yap|tum kayitli kartlarim/.test(pt)) break;
+        if (countMasks(pt) !== 1) break;
+        if (p.querySelectorAll('[role=radio],input[type=radio]').length > 1) break;
+        container = p;
+    }
+    const cRect = container.getBoundingClientRect();
+    const forbid = /(sil|delete|remove|trash|cop|kaldir|odeme|pay|yeni kart|kayitli kart|iptal|cancel|kapat|close|gonder|send)/;
+    let best = null;
+    for (const btn of container.querySelectorAll('button,[role=button],[aria-expanded],[aria-haspopup],a,div,span')) {
+        if (!visible(btn) || isDisabled(btn)) continue;
+        if (btn === cardEl || btn.contains(cardEl)) continue;
+        if (btn.matches('[role=radio],input[type=radio]') || btn.querySelector('[role=radio],input[type=radio]')) continue;
+        if (countMasks(btn.innerText || '') > 0) continue;
+        const clickable = btn.matches('button,[role=button],[aria-expanded],[aria-haspopup],a')
+            || getComputedStyle(btn).cursor === 'pointer';
+        if (!clickable) continue;
+        const br = btn.getBoundingClientRect();
+        if (br.width < 16 || br.width > 120 || br.height < 16 || br.height > 120) continue;
+        if (br.left < cRect.left + cRect.width * 0.55) continue;
+        if (br.bottom < cardRect.top - 16 || br.top > cardRect.bottom + 16) continue;
+        const meta = fold([btn.innerText, btn.getAttribute('aria-label'), btn.getAttribute('title'),
+            btn.id, btn.name, typeof btn.className === 'string' ? btn.className : ''].join(' '));
+        if (forbid.test(meta)) continue;
+        const svgs = btn.querySelectorAll('svg').length;
+        const hasIcon = svgs > 0 || !!btn.querySelector('img,i');
+        const ariaExp = btn.getAttribute('aria-expanded') === 'false';
+        const ariaPopup = !!btn.getAttribute('aria-haspopup');
+        const txt = (btn.innerText || '').trim();
+        const isBtnTag = btn.tagName === 'BUTTON' || btn.getAttribute('role') === 'button';
+        if (!(ariaExp || ariaPopup || hasIcon || (isBtnTag && txt.length <= 4))) continue;
+        let score = 0;
+        if (ariaExp || ariaPopup) score += 100;
+        if (svgs >= 2) score += 60;
+        else if (svgs === 1) score += 45;
+        else if (hasIcon) score += 30;
+        if (txt.length === 0) score += 25;
+        if (isBtnTag) score += 20;
+        if (/(chevron|arrow|down|up|expand|toggle|dropdown|select|ac|list|more|diger|tum)/.test(meta)) score += 15;
+        // 若外层 button 已匹配，跳过它里面的子 div/span
+        if (best && best.el.contains(btn) && best.isBtnTag && !isBtnTag) continue;
+        const area = br.width * br.height;
+        if (!best || score > best.score || (score === best.score && area < best.area)) {
+            best = {el: btn, score, area, isBtnTag};
+        }
+    }
+    if (!best) return null;
+    return {id: mark(best.el), tag: best.el.tagName.toLowerCase(), text: '展开全部已保存银行卡'};
 }
 """
 
@@ -2050,6 +2173,7 @@ class OyunforShop:
                 results.append({
                     "index": len(results),
                     "id": marker,
+                    "clickId": str(row.get("clickId") or marker).strip(),
                     "last4": last4,
                     "brand": raw_brand,
                     "hasRadio": bool(row.get("hasRadio")),
@@ -2057,6 +2181,50 @@ class OyunforShop:
                     "frame": frame,
                 })
         return results
+
+    def expand_saved_cards(self) -> bool:
+        """
+        PayTR 2026 默认在「Kayıtlı Kartlarım」里只折叠展示第 1 张卡，右侧有上下箭头按钮（⌃/⌄），
+        点开后才出现「Tüm Kayıtlı Kartlarım」下拉列表展示所有已绑卡。
+        仅在受信任 HTTPS 支付网关且当前仅见 1 张折叠卡时点击该展开按钮。
+        """
+        top_url = str(getattr(self.page, "url", "") or "")
+        if not self._is_card_gateway_url(top_url):
+            return False
+        cards = self.list_saved_cards()
+        if len(cards) != 1:
+            return False
+        frame = cards[0].get("frame")
+        if not self._is_card_gateway_frame(frame):
+            return False
+        try:
+            if frame.evaluate(JS_SAVED_CARDS_EXPANDED):
+                return False
+            toggle = frame.evaluate(JS_FIND_SAVED_CARDS_TOGGLE, [cards[0]["id"]])
+        except Exception:  # noqa
+            return False
+        if not isinstance(toggle, dict) or not toggle.get("id"):
+            return False
+        if not self.click(toggle, frame=frame, what="展开全部已保存银行卡"):
+            return False
+        self._saved_cards_toggle = (frame, toggle)
+        deadline = time.time() + 2.5
+        while time.time() < deadline:
+            try:
+                if frame.evaluate(JS_SAVED_CARDS_EXPANDED):
+                    break
+            except Exception:  # noqa
+                pass
+            if len(self.list_saved_cards()) >= 2:
+                break
+            try:
+                self.page.wait_for_timeout(200)
+            except Exception:  # noqa
+                time.sleep(0.2)
+        after = self.list_saved_cards()
+        if len(after) >= 2:
+            self.note(f"已展开全部已保存银行卡，共检测到 {len(after)} 张")
+        return True
 
     def saved_card_option(self, last4: str = "") -> Tuple[Any, Optional[Dict[str, Any]]]:
         if last4 == "ask":
@@ -2081,6 +2249,7 @@ class OyunforShop:
             if not self._is_card_gateway_frame(frame):
                 continue
             found = self.find("saved_card", frame=frame, patterns=patterns, maxLen=120,
+                              exclude=[r"^kayitli kartlarim$", r"^tum kayitli kartlarim$", r"yeni kart"],
                               selector="label,input[type=radio],[role=radio],li,div[class*=card i],div[class*=kart i],button,a")
             if found:
                 return frame, found
@@ -2108,7 +2277,7 @@ class OyunforShop:
         return state
 
     def select_saved_card(self, item: Dict[str, Any], card: CardInfo) -> str:
-        """点击并确认选中某一张已绑定银行卡（仅在受信任 HTTPS 支付网关下执行）。"""
+        """点击并确认选中某一张已绑定银行卡（仅在受信任 HTTPS 支付网关下执行，避免误触右侧删除按钮）。"""
         top_url = str(getattr(self.page, "url", "") or "")
         if not self._is_card_gateway_url(top_url):
             raise FlowError("failed", "当前页面不是受信任的 HTTPS 支付网关，已拒绝操作银行卡")
@@ -2118,16 +2287,49 @@ class OyunforShop:
         if not self._is_card_gateway_frame(frame):
             raise FlowError("failed", "检测到非授信域名的银行卡表单，已拒绝操作银行卡")
         idx = int(item.get("index", 0) or 0)
-        self.click(item, frame=frame, what=f"已保存的卡（第 {idx + 1} 张）")
+        item_tail = str(item.get("last4") or "")
+        click_target = dict(item, id=str(item.get("clickId") or item["id"]))
+        self.click(click_target, frame=frame, what=f"已保存的卡（第 {idx + 1} 张）")
         self.card_frame = frame
         self.pause()
         radio_state = self._ensure_radio_checked(item, frame)
+        if radio_state == "missing" and re.fullmatch(r"\d{4}", item_tail):
+            # PayTR 在下拉列表里点中某张卡后可能收起下拉并把该卡显示到顶部预览框，需复核顶部卡正是所选卡且单选已勾选
+            after = self.list_saved_cards()
+            matched_after = [c for c in after if c["last4"] == item_tail]
+            if len(matched_after) == 1:
+                after_item = matched_after[0]
+                after_frame = after_item.get("frame") or frame
+                if not self._is_card_gateway_frame(after_frame):
+                    raise FlowError("failed", "检测到非授信域名的银行卡表单，已拒绝操作银行卡")
+                self.card_frame = after_frame
+                radio_state = self._ensure_radio_checked(after_item, after_frame)
+                item = after_item
         if radio_state in ("missing", "unchecked") or (
                 item.get("hasRadio") and radio_state not in ("checked", "clicked_ok")):
             raise FlowError("failed", "未能选中所选的已绑定银行卡，为防误刷其他卡已停止付款")
+        # 若「Tüm Kayıtlı Kartlarım」浮层仍未自动收起，先收起浮层避免遮挡下方「Ödeme Yap」按钮（并复核所选卡未变）
+        try:
+            still_expanded = bool(frame.evaluate(JS_SAVED_CARDS_EXPANDED))
+        except Exception:  # noqa
+            still_expanded = False
+        if still_expanded:
+            stored = getattr(self, "_saved_cards_toggle", None)
+            collapsed = False
+            if stored and stored[0] is frame and isinstance(stored[1], dict):
+                collapsed = self.click(stored[1], frame=frame, what="收起已保存银行卡列表")
+            if not collapsed:
+                try:
+                    self.page.keyboard.press("Escape")
+                except Exception:  # noqa
+                    pass
+            self.pause(0.3, 0.5)
+            if re.fullmatch(r"\d{4}", item_tail):
+                after_close = self.list_saved_cards()
+                if after_close and not any(c["last4"] == item_tail for c in after_close):
+                    raise FlowError("failed", "收起已保存银行卡列表后所选银行卡发生变化，为防误刷已停止付款")
         # 仅当没有填写卡号、或手动卡尾号与所选卡一致时才填入 CVV，避免把另一张卡的 CVV 填进其他卡
         card_tail = re.sub(r"\D", "", card.number or "")[-4:]
-        item_tail = str(item.get("last4") or "")
         if card.cvv and (not card_tail or card_tail == item_tail):
             for f in self._frames():
                 if not self._is_card_gateway_frame(f):
@@ -2164,6 +2366,8 @@ class OyunforShop:
                     raise FlowError("cancelled", "已按你的指令取消（还没有付款）")
                 if command:
                     live = self.list_saved_cards()
+                    if len(live) < len(cards) and self.expand_saved_cards():
+                        live = self.list_saved_cards()
                     val = command.strip()
                     chosen = None
                     matched_cb = re.fullmatch(r"card:(\d{1,2}):(\d{4})", val)
@@ -2221,6 +2425,8 @@ class OyunforShop:
                         return self.select_saved_card(
                             {"index": 0, "id": found["id"], "last4": "", "hasRadio": False, "frame": frame}, card)
                 live_cards = list(cards) if cards is not None else self.list_saved_cards()
+                if len(live_cards) == 1 and self.expand_saved_cards():
+                    live_cards = self.list_saved_cards()
                 if wanted == "ask":
                     if live_cards and interaction and interaction.can_choose_card():
                         chosen = self.choose_saved_card(live_cards, interaction, verify_timeout)

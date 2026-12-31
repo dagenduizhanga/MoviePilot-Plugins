@@ -752,6 +752,9 @@ class _Run:
                     self.note(f"等了 {GATEWAY_WAIT:.0f} 秒，支付页上还没有出现银行卡表单或已保存的卡")
                 self.interaction.interaction_done()
                 shop.tick_agreements()
+            expand_cards = getattr(shop, "expand_saved_cards", None)
+            if callable(expand_cards):
+                expand_cards()
             shop.snap("gateway")
             saved_cards = list(list_cards()) if callable(list_cards) else []
             if saved_cards:
