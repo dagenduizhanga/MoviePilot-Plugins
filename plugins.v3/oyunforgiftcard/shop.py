@@ -585,279 +585,6 @@ JS_FIND_TOPUP_SEND = "() => {" + _JS_FOLD + r"""
 }
 """
 
-JS_LIST_SAVED_CARDS = "() => {" + _JS_FOLD + r"""
-    const maskRe = /(?:[*•·]{2,}|(?:\b|\d)x{2,}|\.{2,})[\s-]*(\d{4})(?!\d)/g;
-    const extractMasks = s => {
-        const t = fold(s);
-        const out = [];
-        maskRe.lastIndex = 0;
-        let m;
-        while ((m = maskRe.exec(t)) !== null) out.push(m[1]);
-        return out;
-    };
-    const findRadio = el => {
-        if (!el) return null;
-        if (el.matches('[role=radio],input[type=radio]')) return el;
-        const inside = el.querySelector('[role=radio],input[type=radio]');
-        if (inside) return inside;
-        if (el.tagName === 'LABEL' && el.htmlFor) {
-            const byId = document.getElementById(el.htmlFor);
-            if (byId && byId.matches('[role=radio],input[type=radio]')) return byId;
-        }
-        return null;
-    };
-    const radioChecked = r => !!(r && (r.checked || r.getAttribute('aria-checked') === 'true'
-        || r.getAttribute('data-state') === 'checked'));
-    const detectBrand = (el, raw) => {
-        const parts = [raw || ''];
-        for (const img of el.querySelectorAll('img')) {
-            const alt = img.getAttribute('alt') || '';
-            const title = img.getAttribute('title') || '';
-            const src = (img.getAttribute('src') || '').split('?')[0].split('/').pop() || '';
-            parts.push(alt, title, src.replace(/\.[a-z0-9]{2,5}$/i, '').replace(/[_-]+/g, ' '));
-        }
-        let hasMcRed = false, hasMcOrange = false;
-        for (const svg of el.querySelectorAll('svg')) {
-            parts.push(svg.getAttribute('aria-label') || '', svg.getAttribute('title') || '',
-                svg.id || '', typeof svg.className === 'string' ? svg.className : (svg.className && svg.className.baseVal) || '');
-            const t = svg.querySelector('title');
-            if (t) parts.push(t.textContent || '');
-            const markup = (svg.innerHTML || '').toLowerCase();
-            if (/#eb001b|#e4001b|#ff0000/.test(markup)) hasMcRed = true;
-            if (/#f79e1b|#ff5f00|#f79f1a/.test(markup)) hasMcOrange = true;
-        }
-        const hay = fold(parts.join(' '));
-        const brands = [
-            [/ziraat/, 'Ziraat'], [/garanti/, 'Garanti'], [/akbank/, 'Akbank'],
-            [/yapi ?kredi|world/, 'Yapı Kredi'], [/is ?bank|maximum/, 'İş Bankası'],
-            [/vakif/, 'VakıfBank'], [/halkbank|paraf/, 'Halkbank'], [/qnb|finansbank/, 'QNB'],
-            [/enpara/, 'Enpara'], [/denizbank/, 'DenizBank'], [/fibabanka/, 'Fibabanka'],
-            [/kuveyt/, 'Kuveyt Türk'], [/albaraka/, 'Albaraka'], [/\bteb\b/, 'TEB'],
-            [/\bing\b/, 'ING'], [/hsbc/, 'HSBC'], [/papara/, 'Papara'], [/ininal/, 'Ininal'],
-            [/sipay/, 'Sipay'], [/param/, 'Param'], [/ozan/, 'Ozan'], [/fups/, 'Fups'],
-            [/tosla/, 'Tosla'], [/paycell/, 'Paycell'], [/nays/, 'Nays'], [/\bokx\b/, 'OKX'],
-            [/revolut/, 'Revolut'], [/\bwise\b/, 'Wise'], [/redotpay/, 'RedotPay'],
-            [/bybit/, 'Bybit'], [/mastercard|master/, 'Mastercard'], [/\bvisa\b/, 'Visa'],
-            [/\btroy\b/, 'Troy'], [/amex|american ?express/, 'Amex']
-        ];
-        for (const [re, name] of brands) {
-            if (re.test(hay)) return name;
-        }
-        if (hasMcRed && hasMcOrange) return 'Mastercard';
-        return '';
-    };
-    const isRowVisible = el => {
-        if (visible(el)) return true;
-        if (el.tagName === 'INPUT' && el.type === 'radio') {
-            const lab = (el.id && document.querySelector('label[for="' + CSS.escape(el.id) + '"]')) || el.closest('label');
-            return !!(lab && visible(lab));
-        }
-        return false;
-    };
-    const rawFor = el => {
-        if (el.tagName === 'INPUT' && el.type === 'radio') {
-            const lab = (el.id && document.querySelector('label[for="' + CSS.escape(el.id) + '"]')) || el.closest('label');
-            if (lab) return lab.innerText || lab.getAttribute('aria-label') || '';
-        }
-        return el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '';
-    };
-    const safeClickTarget = (row, textEl, radio) => {
-        if (radio && visible(radio)) return radio;
-        if (row.tagName === 'LABEL' && !row.querySelector('button:not([role=radio])')) return row;
-        if (textEl && visible(textEl) && !textEl.querySelector('button:not([role=radio])')) return textEl;
-        return row;
-    };
-    // PayTR 2026 展开「Tüm Kayıtlı Kartlarım」下拉列表时，顶部预览框仍会重复显示当前卡：用标题坐标过滤顶部重复框
-    let allHeaderRect = null;
-    let allHeaderArea = Infinity;
-    for (const el of document.querySelectorAll('div,p,span,h1,h2,h3,h4,h5,h6,label')) {
-        if (!visible(el)) continue;
-        const f = fold(el.innerText || '');
-        if (!f || f.length > 36) continue;
-        if (/^(tum kayitli kartlarim|all saved cards|saved cards)\b/.test(f)) {
-            const r = el.getBoundingClientRect();
-            const area = r.width * r.height;
-            if (area > 0 && area < allHeaderArea) {
-                allHeaderArea = area;
-                allHeaderRect = r;
-            }
-        }
-    }
-    const candidates = [];
-    for (const el of document.querySelectorAll('label,[role=radio],input[type=radio],li,tr,button,a,div,span')) {
-        if (!isRowVisible(el)) continue;
-        const raw = rawFor(el);
-        if (!raw || raw.length > 260) continue;
-        const masks = extractMasks(raw);
-        if (masks.length !== 1) continue;
-        if (el.querySelectorAll('[role=radio],input[type=radio]').length > 1) continue;
-        let row = el;
-        let p = row.parentElement;
-        for (let depth = 0; depth < 6 && p; depth++, p = p.parentElement) {
-            if (/^(BODY|HTML|FORM|MAIN)$/.test(p.tagName) || !visible(p)) break;
-            if (row.matches('label,button,a,[role=radio]')) break;
-            const pText = p.innerText || '';
-            if (pText.length > 260 || extractMasks(pText).length !== 1) break;
-            if (/yeni kartla odeme|tum kayitli kartlarim/.test(fold(pText))) break;
-            if (p.querySelectorAll('[role=radio],input[type=radio]').length > 1) break;
-            if (p.matches('label,button,a,li,tr,[role=radio]')
-                    || (!!findRadio(p) && !findRadio(row))
-                    || (!!p.querySelector('img,svg') && !row.querySelector('img,svg'))) {
-                row = p;
-            }
-        }
-        const finalRaw = rawFor(row) || raw;
-        const r = findRadio(row);
-        if (isDisabled(row) || (r && isDisabled(r))) continue;
-        const interactive = row.matches('label,button,a,li,tr,[role=radio],input[type=radio]');
-        const score = (r ? 100 : 0) + (interactive ? 20 : 0) - Math.min(finalRaw.length, 260) * 0.05;
-        candidates.push({row, textEl: el, last4: masks[0], raw: finalRaw, hasRadio: !!r, checked: radioChecked(r), score});
-    }
-    let kept = [];
-    for (const cand of candidates) {
-        let merged = false;
-        for (let i = 0; i < kept.length; i++) {
-            const prev = kept[i];
-            if (prev.row === cand.row || prev.row.contains(cand.row) || cand.row.contains(prev.row)) {
-                if (cand.score > prev.score) kept[i] = cand;
-                merged = true;
-                break;
-            }
-        }
-        if (!merged) kept.push(cand);
-    }
-    if (allHeaderRect) {
-        const below = kept.filter(c => {
-            const cr = c.row.getBoundingClientRect();
-            return cr.top >= allHeaderRect.top - 4;
-        });
-        if (below.length >= 1) kept = below;
-    }
-    return kept.map(c => {
-        const r = findRadio(c.row);
-        const clickEl = safeClickTarget(c.row, c.textEl, r);
-        return {
-            id: mark(c.row),
-            clickId: mark(clickEl),
-            last4: c.last4,
-            brand: detectBrand(c.row, c.raw),
-            hasRadio: c.hasRadio,
-            checked: c.checked,
-        };
-    });
-}
-"""
-
-JS_SAVED_CARDS_EXPANDED = "() => {" + _JS_FOLD + r"""
-    for (const el of document.querySelectorAll('div,p,span,h1,h2,h3,h4,h5,h6,label')) {
-        if (!visible(el)) continue;
-        const f = fold(el.innerText || '');
-        if (f && f.length <= 36 && /^(tum kayitli kartlarim|all saved cards)\b/.test(f)) return true;
-    }
-    return false;
-}
-"""
-
-JS_FIND_SAVED_CARDS_TOGGLE = "([cardId]) => {" + _JS_FOLD + r"""
-    const maskRe = /(?:[*•·]{2,}|(?:\b|\d)x{2,}|\.{2,})[\s-]*(\d{4})(?!\d)/g;
-    const countMasks = s => {
-        const t = fold(s);
-        let n = 0;
-        maskRe.lastIndex = 0;
-        while (maskRe.exec(t) !== null) n++;
-        return n;
-    };
-    const cardEl = document.querySelector('[data-mpx="' + cardId + '"]');
-    if (!cardEl || !visible(cardEl)) return null;
-    const cardRect = cardEl.getBoundingClientRect();
-    let container = cardEl;
-    let p = cardEl.parentElement;
-    for (let d = 0; d < 4 && p; d++, p = p.parentElement) {
-        if (/^(BODY|HTML|FORM|MAIN)$/.test(p.tagName) || !visible(p)) break;
-        const pt = fold(p.innerText || '');
-        if (pt.length > 320 || /yeni kartla odeme|odeme yap|tum kayitli kartlarim/.test(pt)) break;
-        if (countMasks(pt) !== 1) break;
-        if (p.querySelectorAll('[role=radio],input[type=radio]').length > 1) break;
-        container = p;
-    }
-    const cRect = container.getBoundingClientRect();
-    const forbid = /(sil|delete|remove|trash|cop|kaldir|odeme|pay|yeni kart|kayitli kart|iptal|cancel|kapat|close|gonder|send)/;
-    let best = null;
-    for (const btn of container.querySelectorAll('button,[role=button],[aria-expanded],[aria-haspopup],a,div,span')) {
-        if (!visible(btn) || isDisabled(btn)) continue;
-        if (btn === cardEl || btn.contains(cardEl)) continue;
-        if (btn.matches('[role=radio],input[type=radio]') || btn.querySelector('[role=radio],input[type=radio]')) continue;
-        if (countMasks(btn.innerText || '') > 0) continue;
-        const clickable = btn.matches('button,[role=button],[aria-expanded],[aria-haspopup],a')
-            || getComputedStyle(btn).cursor === 'pointer';
-        if (!clickable) continue;
-        const br = btn.getBoundingClientRect();
-        if (br.width < 16 || br.width > 120 || br.height < 16 || br.height > 120) continue;
-        if (br.left < cRect.left + cRect.width * 0.55) continue;
-        if (br.bottom < cardRect.top - 16 || br.top > cardRect.bottom + 16) continue;
-        const meta = fold([btn.innerText, btn.getAttribute('aria-label'), btn.getAttribute('title'),
-            btn.id, btn.name, typeof btn.className === 'string' ? btn.className : ''].join(' '));
-        if (forbid.test(meta)) continue;
-        const svgs = btn.querySelectorAll('svg').length;
-        const hasIcon = svgs > 0 || !!btn.querySelector('img,i');
-        const ariaExp = btn.getAttribute('aria-expanded') === 'false';
-        const ariaPopup = !!btn.getAttribute('aria-haspopup');
-        const txt = (btn.innerText || '').trim();
-        const isBtnTag = btn.tagName === 'BUTTON' || btn.getAttribute('role') === 'button';
-        if (!(ariaExp || ariaPopup || hasIcon || (isBtnTag && txt.length <= 4))) continue;
-        let score = 0;
-        if (ariaExp || ariaPopup) score += 100;
-        if (svgs >= 2) score += 60;
-        else if (svgs === 1) score += 45;
-        else if (hasIcon) score += 30;
-        if (txt.length === 0) score += 25;
-        if (isBtnTag) score += 20;
-        if (/(chevron|arrow|down|up|expand|toggle|dropdown|select|ac|list|more|diger|tum)/.test(meta)) score += 15;
-        // 若外层 button 已匹配，跳过它里面的子 div/span
-        if (best && best.el.contains(btn) && best.isBtnTag && !isBtnTag) continue;
-        const area = br.width * br.height;
-        if (!best || score > best.score || (score === best.score && area < best.area)) {
-            best = {el: btn, score, area, isBtnTag};
-        }
-    }
-    if (!best) return null;
-    return {id: mark(best.el), tag: best.el.tagName.toLowerCase(), text: '展开全部已保存银行卡'};
-}
-"""
-
-_JS_ENSURE_RADIO = r"""([id, clickIfUnchecked]) => {
-    const el = document.querySelector('[data-mpx="' + id + '"]');
-    if (!el) return 'missing';
-    const radioOf = node => {
-        if (!node) return null;
-        if (node.matches('[role=radio],input[type=radio]')) return node;
-        const inside = node.querySelector('[role=radio],input[type=radio]');
-        if (inside) return inside;
-        if (node.tagName === 'LABEL' && node.htmlFor) {
-            const byId = document.getElementById(node.htmlFor);
-            if (byId && byId.matches('[role=radio],input[type=radio]')) return byId;
-        }
-        return null;
-    };
-    let radio = radioOf(el);
-    if (!radio) {
-        let p = el.parentElement;
-        for (let d = 0; d < 3 && p; d++, p = p.parentElement) {
-            if (p.querySelectorAll('[role=radio],input[type=radio]').length === 1) {
-                radio = radioOf(p);
-                if (radio) break;
-            }
-        }
-    }
-    if (!radio) return 'none';
-    const isChecked = !!(radio.checked || radio.getAttribute('aria-checked') === 'true'
-        || radio.getAttribute('data-state') === 'checked');
-    if (isChecked) return 'checked';
-    if (!clickIfUnchecked) return 'unchecked';
-    radio.click();
-    return 'clicked';
-}"""
-
 JS_TOPUP_DIAG = "() => {" + _JS_FOLD + r"""
     const countSel = sel => {
         const els = Array.from(document.querySelectorAll(sel));
@@ -1032,17 +759,6 @@ class Interaction:
 
     def interaction_done(self) -> None:
         """验证或付款等待结束，释放对日常消息的接管。"""
-
-    def can_choose_card(self) -> bool:
-        """是否允许在 PayTR 支付页多张已绑定银行卡时暂停并让用户点选。"""
-        return False
-
-    def saved_cards_seen(self, cards: Sequence[Dict[str, Any]]) -> None:
-        """在 PayTR 支付页发现已绑定银行卡列表时的回调（供插件加密缓存）。"""
-
-    def card_choice_needed(self, cards: Sequence[Dict[str, Any]], missing_last4: str = "",
-                           screenshot: Optional[Path] = None) -> None:
-        """PayTR 支付页有多张已绑定银行卡（或指定尾号未找到）时请求用户选择。"""
 
     def poll(self) -> Optional[str]:
         """非阻塞取用户输入：数字验证码 / 'ok' / 'cancel'；没有输入返回 None"""
@@ -2147,97 +1863,7 @@ class OyunforShop:
         return any(self._is_card_gateway_frame(frame) and bool(self._find_input("number", frame))
                    for frame in self._frames())
 
-    def list_saved_cards(self) -> List[Dict[str, Any]]:
-        """扫描受信任 HTTPS 支付网关上可见的已绑定银行卡（每行严格只含一张卡），返回脱敏信息列表。"""
-        top_url = str(getattr(self.page, "url", "") or "")
-        if not self._is_card_gateway_url(top_url):
-            return []
-        results: List[Dict[str, Any]] = []
-        for frame in self._frames():
-            if not self._is_card_gateway_frame(frame):
-                continue
-            try:
-                rows = frame.evaluate(JS_LIST_SAVED_CARDS)
-            except Exception:  # noqa
-                continue
-            if not isinstance(rows, list):
-                continue
-            for row in rows:
-                if not isinstance(row, dict) or row.get("disabled"):
-                    continue
-                marker = str(row.get("id") or "").strip()
-                last4 = str(row.get("last4") or "").strip()
-                if not marker or not re.fullmatch(r"\d{4}", last4):
-                    continue
-                raw_brand = re.sub(r"[\d\x00-\x1f\x7f]+", "", str(row.get("brand") or "")).strip()[:16]
-                results.append({
-                    "index": len(results),
-                    "id": marker,
-                    "clickId": str(row.get("clickId") or marker).strip(),
-                    "last4": last4,
-                    "brand": raw_brand,
-                    "hasRadio": bool(row.get("hasRadio")),
-                    "checked": bool(row.get("checked")),
-                    "frame": frame,
-                })
-        return results
-
-    def expand_saved_cards(self) -> bool:
-        """
-        PayTR 2026 默认在「Kayıtlı Kartlarım」里只折叠展示第 1 张卡，右侧有上下箭头按钮（⌃/⌄），
-        点开后才出现「Tüm Kayıtlı Kartlarım」下拉列表展示所有已绑卡。
-        仅在受信任 HTTPS 支付网关且当前仅见 1 张折叠卡时点击该展开按钮。
-        """
-        top_url = str(getattr(self.page, "url", "") or "")
-        if not self._is_card_gateway_url(top_url):
-            return False
-        cards = self.list_saved_cards()
-        if len(cards) != 1:
-            return False
-        frame = cards[0].get("frame")
-        if not self._is_card_gateway_frame(frame):
-            return False
-        try:
-            if frame.evaluate(JS_SAVED_CARDS_EXPANDED):
-                return False
-            toggle = frame.evaluate(JS_FIND_SAVED_CARDS_TOGGLE, [cards[0]["id"]])
-        except Exception:  # noqa
-            return False
-        if not isinstance(toggle, dict) or not toggle.get("id"):
-            return False
-        if not self.click(toggle, frame=frame, what="展开全部已保存银行卡"):
-            return False
-        self._saved_cards_toggle = (frame, toggle)
-        deadline = time.time() + 2.5
-        while time.time() < deadline:
-            try:
-                if frame.evaluate(JS_SAVED_CARDS_EXPANDED):
-                    break
-            except Exception:  # noqa
-                pass
-            if len(self.list_saved_cards()) >= 2:
-                break
-            try:
-                self.page.wait_for_timeout(200)
-            except Exception:  # noqa
-                time.sleep(0.2)
-        after = self.list_saved_cards()
-        if len(after) >= 2:
-            self.note(f"已展开全部已保存银行卡，共检测到 {len(after)} 张")
-        return True
-
     def saved_card_option(self, last4: str = "") -> Tuple[Any, Optional[Dict[str, Any]]]:
-        if last4 == "ask":
-            return None, None
-        if not self.override_selectors("saved_card"):
-            cards = self.list_saved_cards()
-            if cards:
-                if last4:
-                    for item in cards:
-                        if item["last4"] == last4:
-                            return item["frame"], item
-                else:
-                    return cards[0]["frame"], cards[0]
         patterns = []
         if last4:
             patterns.append(rf"(\*|x|•|\.){{2,}}[ -]?{re.escape(last4)}\b")
@@ -2249,222 +1875,55 @@ class OyunforShop:
             if not self._is_card_gateway_frame(frame):
                 continue
             found = self.find("saved_card", frame=frame, patterns=patterns, maxLen=120,
-                              exclude=[r"^kayitli kartlarim$", r"^tum kayitli kartlarim$", r"yeni kart"],
                               selector="label,input[type=radio],[role=radio],li,div[class*=card i],div[class*=kart i],button,a")
             if found:
                 return frame, found
         return None, None
 
-    def _ensure_radio_checked(self, found: Dict[str, Any], frame: Any = None) -> str:
+    def _ensure_radio_checked(self, found: Dict[str, Any], frame: Any = None) -> None:
         """点了已保存卡那一行后，确认里面的单选框真的选中了（PayTR 的单选是 Radix 的 button[role=radio]）"""
         target = frame or self.page
         try:
-            state = str(target.evaluate(_JS_ENSURE_RADIO, [found["id"], True]) or "none")
+            state = target.evaluate(r"""id => {
+                const el = document.querySelector('[data-mpx="' + id + '"]');
+                if (!el) return 'missing';
+                const radio = el.matches('[role=radio],input[type=radio]') ? el : el.querySelector('[role=radio],input[type=radio]');
+                if (!radio) return 'none';
+                if (radio.checked || radio.getAttribute('aria-checked') === 'true' || radio.getAttribute('data-state') === 'checked') return 'checked';
+                radio.click();
+                return 'clicked';
+            }""", found["id"])
         except Exception:  # noqa
-            return "unchecked"
+            return
         if state == "clicked":
             self.note("已保存卡的单选框还没选中，直接点了单选框")
             self.pause(0.4, 0.8)
-            try:
-                verify = str(target.evaluate(_JS_ENSURE_RADIO, [found["id"], False]) or "unchecked")
-            except Exception:  # noqa
-                return "unchecked"
-            if verify == "checked":
-                return "clicked_ok"
-            if verify in ("missing", "none"):
-                return verify
-            return "unchecked"
-        return state
 
-    def select_saved_card(self, item: Dict[str, Any], card: CardInfo) -> str:
-        """点击并确认选中某一张已绑定银行卡（仅在受信任 HTTPS 支付网关下执行，避免误触右侧删除按钮）。"""
-        top_url = str(getattr(self.page, "url", "") or "")
-        if not self._is_card_gateway_url(top_url):
-            raise FlowError("failed", "当前页面不是受信任的 HTTPS 支付网关，已拒绝操作银行卡")
-        frame = item.get("frame")
-        if frame is None:
-            frame = self.page
-        if not self._is_card_gateway_frame(frame):
-            raise FlowError("failed", "检测到非授信域名的银行卡表单，已拒绝操作银行卡")
-        idx = int(item.get("index", 0) or 0)
-        item_tail = str(item.get("last4") or "")
-        click_target = dict(item, id=str(item.get("clickId") or item["id"]))
-        self.click(click_target, frame=frame, what=f"已保存的卡（第 {idx + 1} 张）")
-        self.card_frame = frame
-        self.pause()
-        radio_state = self._ensure_radio_checked(item, frame)
-        if radio_state == "missing" and re.fullmatch(r"\d{4}", item_tail):
-            # PayTR 在下拉列表里点中某张卡后可能收起下拉并把该卡显示到顶部预览框，需复核顶部卡正是所选卡且单选已勾选
-            after = self.list_saved_cards()
-            matched_after = [c for c in after if c["last4"] == item_tail]
-            if len(matched_after) == 1:
-                after_item = matched_after[0]
-                after_frame = after_item.get("frame") or frame
-                if not self._is_card_gateway_frame(after_frame):
-                    raise FlowError("failed", "检测到非授信域名的银行卡表单，已拒绝操作银行卡")
-                self.card_frame = after_frame
-                radio_state = self._ensure_radio_checked(after_item, after_frame)
-                item = after_item
-        if radio_state in ("missing", "unchecked") or (
-                item.get("hasRadio") and radio_state not in ("checked", "clicked_ok")):
-            raise FlowError("failed", "未能选中所选的已绑定银行卡，为防误刷其他卡已停止付款")
-        # 若「Tüm Kayıtlı Kartlarım」浮层仍未自动收起，先收起浮层避免遮挡下方「Ödeme Yap」按钮（并复核所选卡未变）
-        try:
-            still_expanded = bool(frame.evaluate(JS_SAVED_CARDS_EXPANDED))
-        except Exception:  # noqa
-            still_expanded = False
-        if still_expanded:
-            stored = getattr(self, "_saved_cards_toggle", None)
-            collapsed = False
-            if stored and stored[0] is frame and isinstance(stored[1], dict):
-                collapsed = self.click(stored[1], frame=frame, what="收起已保存银行卡列表")
-            if not collapsed:
-                try:
-                    self.page.keyboard.press("Escape")
-                except Exception:  # noqa
-                    pass
-            self.pause(0.3, 0.5)
-            if re.fullmatch(r"\d{4}", item_tail):
-                after_close = self.list_saved_cards()
-                if after_close and not any(c["last4"] == item_tail for c in after_close):
-                    raise FlowError("failed", "收起已保存银行卡列表后所选银行卡发生变化，为防误刷已停止付款")
-        # 仅当没有填写卡号、或手动卡尾号与所选卡一致时才填入 CVV，避免把另一张卡的 CVV 填进其他卡
-        card_tail = re.sub(r"\D", "", card.number or "")[-4:]
-        if card.cvv and (not card_tail or card_tail == item_tail):
-            for f in self._frames():
-                if not self._is_card_gateway_frame(f):
-                    continue
-                cvv = self._find_input("cvv", f)
-                if cvv:
-                    self._fill(cvv, card.cvv, "CVV", frame=f, secret=True, digits=True)
-                    break
-        return "saved"
-
-    def choose_saved_card(self, cards: Sequence[Dict[str, Any]], interaction: Interaction, timeout: int,
-                          missing_last4: str = "") -> Dict[str, Any]:
-        """当 PayTR 上有多张已绑定银行卡（或指定尾号不在列表）时，通知用户选择并等待回复。"""
-        if interaction.cancelled():
-            raise FlowError("cancelled", "已按你的指令取消（还没有付款）")
-        while True:
-            stale = interaction.poll()
-            if stale is None:
-                break
-            if stale == "cancel" or interaction.cancelled():
-                raise FlowError("cancelled", "已按你的指令取消（还没有付款）")
-        public_cards = [
-            {"index": i, "last4": c["last4"], "brand": c.get("brand", ""), "checked": bool(c.get("checked"))}
-            for i, c in enumerate(cards)
-        ]
-        shot = self.snap("card-select")
-        interaction.card_choice_needed(public_cards, missing_last4=missing_last4, screenshot=shot)
-        deadline = time.time() + max(1, int(timeout or 300))
-        try:
-            while True:
-                command = interaction.poll()
-                if command == "cancel" or interaction.cancelled():
-                    self.snap("cancelled")
-                    raise FlowError("cancelled", "已按你的指令取消（还没有付款）")
-                if command:
-                    live = self.list_saved_cards()
-                    if len(live) < len(cards) and self.expand_saved_cards():
-                        live = self.list_saved_cards()
-                    val = command.strip()
-                    chosen = None
-                    matched_cb = re.fullmatch(r"card:(\d{1,2}):(\d{4})", val)
-                    if matched_cb:
-                        idx, tail = int(matched_cb.group(1)), matched_cb.group(2)
-                        if 0 <= idx < len(live) and live[idx]["last4"] == tail:
-                            chosen = live[idx]
-                        else:
-                            tail_matches = [c for c in live if c["last4"] == tail]
-                            if len(tail_matches) == 1:
-                                chosen = tail_matches[0]
-                    elif re.fullmatch(r"[1-9]\d?", val):
-                        idx = int(val) - 1
-                        if (0 <= idx < len(cards) and len(live) == len(cards)
-                                and 0 <= idx < len(live) and live[idx]["last4"] == cards[idx]["last4"]):
-                            chosen = live[idx]
-                    else:
-                        matched_tail = re.fullmatch(
-                            r"(?:#|\*|card[:=\s]*|卡[:：\s]*|尾号[:：\s]*)?(\d{4})", val, re.I)
-                        if matched_tail:
-                            tail = matched_tail.group(1)
-                            tail_matches = [c for c in live if c["last4"] == tail]
-                            if len(tail_matches) == 1:
-                                chosen = tail_matches[0]
-                    if chosen is not None:
-                        return chosen
-                    if not live:
-                        raise FlowError("failed", "支付页上的已绑定银行卡列表已变化，为防误刷已停止付款")
-                    if matched_cb or re.fullmatch(r"[1-9]\d?", val) or re.fullmatch(
-                            r"(?:#|\*|card[:=\s]*|卡[:：\s]*|尾号[:：\s]*)?(\d{4})", val, re.I):
-                        raise FlowError("failed", "支付页上的已绑定银行卡列表已变化，为防误刷已停止付款")
-                    interaction.verification_feedback("未识别卡号，请点击上方按钮或回复序号/4位尾号")
-                if time.time() >= deadline:
-                    self.snap("verify-timeout")
-                    raise FlowError("timeout", "等待选择付款银行卡超时，未付款")
-                try:
-                    self.page.wait_for_timeout(300)
-                except Exception:  # noqa
-                    time.sleep(0.3)
-        finally:
-            interaction.interaction_done()
-
-    def fill_card(self, card: CardInfo, cards: Optional[Sequence[Dict[str, Any]]] = None,
-                  interaction: Optional[Interaction] = None, verify_timeout: int = 300) -> str:
+    def fill_card(self, card: CardInfo) -> str:
         """选择已保存的卡，或填写卡信息；返回使用方式"""
         try:
             top_url = str(getattr(self.page, "url", "") or "")
             if not self._is_card_gateway_url(top_url):
                 raise FlowError("failed", "当前页面不是受信任的 HTTPS 支付网关，已拒绝填写银行卡信息")
             if card.use_saved:
-                wanted = (card.saved_last4 or "").strip()
-                if self.override_selectors("saved_card") and not wanted:
-                    frame, found = self.saved_card_option("")
-                    if found:
-                        return self.select_saved_card(
-                            {"index": 0, "id": found["id"], "last4": "", "hasRadio": False, "frame": frame}, card)
-                live_cards = list(cards) if cards is not None else self.list_saved_cards()
-                if len(live_cards) == 1 and self.expand_saved_cards():
-                    live_cards = self.list_saved_cards()
-                if wanted == "ask":
-                    if live_cards and interaction and interaction.can_choose_card():
-                        chosen = self.choose_saved_card(live_cards, interaction, verify_timeout)
-                        return self.select_saved_card(chosen, card)
-                    if not live_cards:
-                        raise FlowError("failed", "支付页上没有检测到已绑定的银行卡，未付款")
-                    if len(live_cards) == 1:
-                        return self.select_saved_card(live_cards[0], card)
-                    raise FlowError("failed", "支付页检测到多张已绑定银行卡，请从消息会话发起并选择银行卡")
-                if re.fullmatch(r"\d{4}", wanted):
-                    matches = [c for c in live_cards if c["last4"] == wanted]
-                    if len(matches) == 1:
-                        return self.select_saved_card(matches[0], card)
-                    if len(matches) >= 2:
-                        if interaction and interaction.can_choose_card():
-                            chosen = self.choose_saved_card(matches, interaction, verify_timeout)
-                            return self.select_saved_card(chosen, card)
-                        raise FlowError("failed", "支付页上有不止一张同尾号的已绑定银行卡，无法自动区分，已停止付款")
-                    frame, found = self.saved_card_option(wanted)
-                    if found:
-                        return self.select_saved_card(
-                            {"index": 0, "id": found["id"], "last4": wanted,
-                             "hasRadio": bool(found.get("hasRadio")), "frame": frame}, card)
-                    if live_cards and interaction and interaction.can_choose_card():
-                        chosen = self.choose_saved_card(live_cards, interaction, verify_timeout, missing_last4=wanted)
-                        return self.select_saved_card(chosen, card)
-                    raise FlowError("failed", "支付页上未找到所选尾号的已绑定银行卡，为防误刷其他卡已停止付款")
-                if len(live_cards) >= 2 and interaction and interaction.can_choose_card():
-                    self.note(f"检测到 {len(live_cards)} 张已保存的银行卡，等待选择")
-                    chosen = self.choose_saved_card(live_cards, interaction, verify_timeout)
-                    return self.select_saved_card(chosen, card)
-                if live_cards:
-                    return self.select_saved_card(live_cards[0], card)
-                frame, found = self.saved_card_option("")
+                frame, found = self.saved_card_option(card.saved_last4)
                 if found:
-                    return self.select_saved_card(
-                        {"index": 0, "id": found["id"], "last4": "",
-                         "hasRadio": bool(found.get("hasRadio")), "frame": frame}, card)
+                    if not self._is_card_gateway_frame(frame):
+                        raise FlowError("failed", "检测到非授信域名的银行卡表单，已拒绝填写银行卡信息")
+                    self.click(found, frame=frame, what=f"已保存的卡（{(found.get('text') or '')[:40]}）")
+                    self.card_frame = frame
+                    self.pause()
+                    self._ensure_radio_checked(found, frame)
+                    # 已保存卡可能还要求 CVV
+                    if card.cvv:
+                        for f in self._frames():
+                            if not self._is_card_gateway_frame(f):
+                                continue
+                            cvv = self._find_input("cvv", f)
+                            if cvv:
+                                self._fill(cvv, card.cvv, "CVV", frame=f, secret=True, digits=True)
+                                break
+                    return "saved"
                 if not card.has_manual:
                     raise FlowError("failed", "没有找到已保存的卡，插件里也没有填写完整的卡信息")
                 self.note("没有找到已保存的卡，改为填写卡信息")

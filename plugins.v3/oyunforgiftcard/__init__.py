@@ -23,7 +23,7 @@ import time
 import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import pytz
@@ -124,8 +124,6 @@ class _Job:
         self.qr_token = secrets.token_hex(16)
         # 是否在等用户直接回复验证码（结束时要释放）
         self.text_input = False
-        # PayTR 支付页扫描到的已绑定银行卡候选项（脱敏：仅序号/品牌/后4位）
-        self.card_choices: List[Dict[str, Any]] = []
 
 
 class _WarmSession:
@@ -194,28 +192,14 @@ class _PluginInteraction(Interaction):
 
     def interaction_done(self) -> None:
         self.job.waiting = ""
-        self.job.card_choices = []
         self.plugin.release_text_input(self.job)
-
-    def can_choose_card(self) -> bool:
-        return self.plugin._has_target(self.job.reply)
-
-    def saved_cards_seen(self, cards: Sequence[Dict[str, Any]]) -> None:
-        self.plugin._save_saved_cards(cards)
-
-    def card_choice_needed(self, cards: Sequence[Dict[str, Any]], missing_last4: str = "",
-                           screenshot: Optional[Path] = None) -> None:
-        self.job.waiting = "card_select"
-        self.job.card_choices = [dict(c) for c in cards]
-        self.job.screenshot = screenshot or self.job.screenshot
-        self.plugin.notify_card_choice(self.job, cards, missing_last4=missing_last4)
 
     def poll(self) -> Optional[str]:
         try:
             value = self.job.inbox.get_nowait()
         except queue.Empty:
             return None
-        if value not in ("ok", "cancel", "resend") and not str(value).startswith("card:"):
+        if value not in ("ok", "cancel", "resend"):
             self.plugin.send(self.job.reply, "【Oyunfor 验证】", "已收到验证码，正在提交……", force=True)
         return value
 
@@ -231,7 +215,7 @@ class OyunforGiftCard(_PluginBase):
     # 插件图标
     plugin_icon = "oyunforgiftcard.png"
     # 插件版本
-    plugin_version = "2.4.5"
+    plugin_version = "2.4.6"
     # 插件作者
     plugin_author = "dagenduizhanga"
     # 作者主页
@@ -736,7 +720,7 @@ class OyunforGiftCard(_PluginBase):
             pass
 
     def handle_text_code(self, reply: dict, text: str):
-        """用户直接回复的一条普通消息：当验证码（或选卡回复）交给正在等待的任务"""
+        """用户直接回复的一条普通消息：当验证码交给正在等待的任务"""
         job = self._job
         value = (text or "").strip()
         if value in ("取消", "退出", "cancel", "q", "quit", "exit"):
@@ -746,18 +730,11 @@ class OyunforGiftCard(_PluginBase):
         if not job or not job.waiting or job.waiting == "binance":
             self.send(reply, "【Oyunfor】", "现在没有在等验证码", force=True, save_history=False)
             return
-        selecting_card = job.waiting == "card_select"
         ok, message = self.submit_code(value)
         if not ok:
-            if selecting_card:
-                self.send(reply, "【Oyunfor 选择银行卡】", f"{message}，请点上方按钮或回复序号/4位尾号",
-                          force=True, save_history=False)
-            else:
-                # 格式不对：提示一下，继续等下一条
-                self.send(reply, "【Oyunfor 验证】", f"{message}，请直接发验证码数字", force=True, save_history=False)
+            # 格式不对：提示一下，继续等下一条
+            self.send(reply, "【Oyunfor 验证】", f"{message}，请直接发验证码数字", force=True, save_history=False)
             self.await_text_input(job)
-        elif selecting_card:
-            self.send(reply, "【Oyunfor 选择银行卡】", message, force=True, save_history=False)
 
     def qr_image_url(self, job: _Job) -> Optional[str]:
         """给消息渠道取二维码图片用的地址（MoviePilot 自己去取，再以图片发给 Telegram 等渠道）"""
@@ -817,120 +794,12 @@ class OyunforGiftCard(_PluginBase):
             return matches[0]
         return None
 
-    @staticmethod
-    def _sanitize_saved_cards(cards: Sequence[Dict[str, Any]]) -> List[Dict[str, str]]:
-        cleaned: List[Dict[str, str]] = []
-        for card in cards or ():
-            if not isinstance(card, dict):
-                continue
-            last4 = str(card.get("last4") or "").strip()
-            if not re.fullmatch(r"\d{4}", last4):
-                continue
-            brand = re.sub(r"[\d\x00-\x1f\x7f]+", "", str(card.get("brand") or "")).strip()[:16]
-            cleaned.append({"last4": last4, "brand": brand})
-            if len(cleaned) >= 8:
-                break
-        return cleaned
-
-    @staticmethod
-    def _format_card_label(card: Dict[str, Any], short: bool = False) -> str:
-        last4 = str(card.get("last4") or "").strip()
-        brand = str(card.get("brand") or "").strip()
-        if short:
-            return f"{brand} ••{last4}" if brand else f"••{last4}"
-        return f"{brand} •••• {last4}" if brand else f"•••• {last4}"
-
-    def _save_saved_cards(self, cards: Sequence[Dict[str, Any]]) -> None:
-        if not self._vault or not self._vault.ready:
-            return
-        cleaned = self._sanitize_saved_cards(cards)
-        if not cleaned:
-            return
-        try:
-            enc = self._vault.encrypt(cleaned, purpose="saved_cards")
-            self.save_data("saved_cards_enc", enc)
-        except Exception as err:
-            logger.warning(f"Oyunfor：加密保存已绑定银行卡摘要失败（{type(err).__name__}）")
-
-    def _saved_cards(self) -> List[Dict[str, str]]:
-        if not self._vault or not self._vault.ready:
-            return []
-        enc = self.get_data("saved_cards_enc")
-        if not enc:
-            return []
-        try:
-            data = self._vault.decrypt(enc, purpose="saved_cards")
-        except VaultError:
-            return []
-        if not isinstance(data, list):
-            return []
-        return self._sanitize_saved_cards(data)
-
-    def _distinct_saved_cards(self) -> List[Dict[str, str]]:
-        cards = self._saved_cards()
-        if len(cards) < 2 or len({c["last4"] for c in cards}) != len(cards):
-            return []
-        return cards
-
-    def notify_card_choice(self, job: _Job, cards: Sequence[Dict[str, Any]], missing_last4: str = ""):
-        plugin_id = self.__class__.__name__
-        plain = self.await_text_input(job)
-        minutes = max(1, self._verify_timeout // 60)
-        buttons = [
-            [{"text": f"💳 {i + 1}. {self._format_card_label(c, short=True)}",
-              "callback_data": f"[PLUGIN]{plugin_id}|card:{i}:{c['last4']}"}
-             for i, c in list(enumerate(cards))[pos:pos + 2]]
-            for pos in range(0, len(cards), 2)
-        ]
-        buttons.append([{"text": "❌ 取消购买", "callback_data": f"[PLUGIN]{plugin_id}|cancel"}])
-        lines: List[str] = []
-        if missing_last4:
-            lines.append(f"⚠️ 支付页上未找到尾号 •••• {missing_last4} 的已绑卡（为防误刷其他卡已暂停）。")
-        lines.append(f"PayTR 支付页检测到 {len(cards)} 张已绑定银行卡，请点击按钮选择本次付款卡：")
-        for i, c in enumerate(cards):
-            lines.append(f"{i + 1}. {self._format_card_label(c)}")
-        how = "也可以直接回复序号（如 1）或 4 位卡尾号" if plain else f"也可以回复 {self._cmd('code')} 序号或4位尾号"
-        lines.append(f"{how}；⏳ {minutes} 分钟内有效。")
-        self.send(job.reply, "【Oyunfor 选择银行卡】", "\n".join(lines), buttons=buttons,
-                  force=True, save_history=False)
-
-    @staticmethod
-    def _resolve_card_choice(job: _Job, raw: str) -> Tuple[Optional[Dict[str, Any]], str]:
-        choices = list(getattr(job, "card_choices", ()) or ())
-        if not choices:
-            return None, "当前没有可选的银行卡列表"
-        val = (raw or "").strip()
-        m_idx = re.fullmatch(r"[1-9]\d?", val)
-        if m_idx:
-            idx = int(val) - 1
-            if 0 <= idx < len(choices):
-                return choices[idx], ""
-            return None, f"序号超出范围，请回复 1~{len(choices)} 或 4 位卡尾号"
-        m_tail = re.fullmatch(r"(?:#|\*|card[:=\s]*|卡[:：\s]*|尾号[:：\s]*)?(\d{4})", val, re.I)
-        if m_tail:
-            tail = m_tail.group(1)
-            matches = [c for c in choices if str(c.get("last4") or "") == tail]
-            if len(matches) == 1:
-                return matches[0], ""
-            if len(matches) >= 2:
-                return None, f"有 {len(matches)} 张尾号 {tail} 的卡，请回复序号（1~{len(choices)}）或点上方按钮"
-            return None, "没有找到对应尾号或序号的已绑定银行卡"
-        return None, "格式不对，请点击上方按钮或回复序号/4位尾号"
-
     def submit_code(self, raw: str) -> Tuple[bool, str]:
-        """接收用户的验证码 / 确认 / 银行卡选择"""
+        """接收用户的验证码 / 确认"""
         job = self._job
         if not job:
             return False, "当前没有进行中的任务"
         value = (raw or "").strip()
-        if job.waiting == "card_select":
-            choice, err = self._resolve_card_choice(job, value)
-            if not choice:
-                return False, err
-            idx = int(choice.get("index", 0) or 0)
-            last4 = str(choice.get("last4") or "")
-            job.inbox.put(f"card:{idx}:{last4}")
-            return True, f"已选择 {self._format_card_label(choice)}，正在继续付款……"
         if value.lower() in ("", "ok", "done", "yes", "approved", "已确认", "确认"):
             job.inbox.put("ok")
             if job.waiting == "binance":
@@ -1036,29 +905,8 @@ class OyunforGiftCard(_PluginBase):
             logger.error("Oyunfor：无法启动后台任务")
             return False
 
-    @staticmethod
-    def _extract_card_arg(arg_str: str) -> Tuple[str, str, str]:
-        """从命令参数中提取可选银行卡尾号（#1234 / *1234 / card:1234 / card=ask 等），保留其余参数给 parse_buy_args。"""
-        kept: List[str] = []
-        chosen = ""
-        for token in (arg_str or "").split():
-            low = token.lower()
-            if low in ("选卡", "#选卡", "askcard"):
-                val = "ask"
-            else:
-                matched = re.fullmatch(r"(?:#|\*|card[:=]|卡[:：]?|尾号[:：]?)(\d{4}|ask)", token, re.I)
-                if not matched:
-                    kept.append(token)
-                    continue
-                val = matched.group(1).lower()
-            if chosen:
-                return "", "", "银行卡尾号只能指定一次"
-            chosen = val
-        return " ".join(kept), chosen, ""
-
     def start_purchase(self, amount: Optional[int] = None, product_url: str = "", quantity: int = 0,
-                       reply: Optional[dict] = None, trigger: str = "手动", force_dry: bool = False,
-                       card_last4: str = "") -> Tuple[bool, str]:
+                       reply: Optional[dict] = None, trigger: str = "手动", force_dry: bool = False) -> Tuple[bool, str]:
         if self._lock is None:
             self._lock = threading.Lock()
         if not self._vault or not self._vault.ready:
@@ -1120,14 +968,9 @@ class OyunforGiftCard(_PluginBase):
                 return False, "已有任务在进行中，请稍后再试"
             if not dry_run and self._daily_limit and self.today_spent_count() >= self._daily_limit:
                 return False, f"今天已达到每日上限 {self._daily_limit} 次（含待核实订单）"
-            card_choice = str(card_last4 or "").strip()
-            if card_choice and card_choice != "ask" and not re.fullmatch(r"\d{4}", card_choice):
-                return False, "银行卡尾号格式不正确（应为 4 位数字）"
             quick_item = self._quick_item(amount) if self._quick_mode and amount and not product_url else None
             request = PurchaseRequest(amount=amount, product_url=product_url, quantity=quantity or self._quantity,
                                       pay_mode=self._pay_mode, dry_run=dry_run, max_total=self._max_total,
-                                      card=CardInfo(saved_last4=card_choice if self._pay_mode == "card" else "",
-                                                    use_saved=True),
                                       verify_timeout=self._verify_timeout, pay_timeout=self._pay_timeout * 60,
                                       pick_amount=config_amount, quick_item=quick_item,
                                       known_codes=_KnownCodes(self._vault, self.get_data("known_fp") or []))
@@ -1291,12 +1134,8 @@ class OyunforGiftCard(_PluginBase):
             if self._has_target(job.reply) and self._actor(job.reply) != self._actor(reply):
                 return False, "已有任务在进行中，请稍后再试"
             elapsed = int(time.monotonic() - job.started)
-            stage = {
-                "binance": "等你用币安付款",
-                "login": "等待登录验证码",
-                "otp": "等待银行卡验证",
-                "card_select": "等待选择付款银行卡",
-            }.get(job.waiting, job.stage)
+            stage = {"binance": "等你用币安付款", "login": "等待登录验证码", "otp": "等待银行卡验证"}.get(
+                job.waiting, job.stage)
             return True, f"任务进行中（{elapsed} 秒）\n{stage}"
         warm = self._warm
         if warm is not None and warm.state == "starting":
@@ -1480,10 +1319,9 @@ class OyunforGiftCard(_PluginBase):
                           buttons=cancel if edit else None, edit=edit)
             # 敏感信息只在这里解密，任务结束即丢弃
             creds = handover.get("creds") or self.read_secrets()
-            saved_last4 = request.card.saved_last4 if self._pay_mode == "card" else ""
             request.card = CardInfo(number=creds.get("card_number", ""), holder=creds.get("card_holder", ""),
                                     expiry=creds.get("card_expiry", ""), cvv=creds.get("card_cvv", ""),
-                                    saved_last4=saved_last4, use_saved=True)
+                                    use_saved=True)
             session: Optional[Session] = handover.get("session")
             try:
                 # Playwright 同步接口不能运行在带事件循环的线程里：这里是独立线程
@@ -1697,9 +1535,9 @@ class OyunforGiftCard(_PluginBase):
 
     def get_command(self) -> List[Dict[str, Any]]:
         commands = [
-            ("", "Oyunfor 买礼品卡：发 /oyunfor 弹出面额按钮；/oyunfor 250 [#尾号] 买 1 张 250 TL"),
-            ("buy", "Oyunfor 购买礼品卡（同 /oyunfor；参数：面额 数量 [#尾号]，如 250 2 #1234）"),
-            ("code", "Oyunfor 提交验证码或银行卡选择（参数：验证码 / 序号 / 4位尾号；不带参数=已在App确认）"),
+            ("", "Oyunfor 买礼品卡：发 /oyunfor 弹出面额按钮；/oyunfor 250 直接买 1 张 250 TL"),
+            ("buy", "Oyunfor 购买礼品卡（同 /oyunfor；参数：面额 数量，如 250 2）"),
+            ("code", "Oyunfor 提交验证码（参数：验证码；不带参数=已在App确认）"),
             ("paid", "Oyunfor 我已用币安付款（让插件去订单页确认）"),
             ("cancel", "Oyunfor 取消当前购买"),
             ("status", "Oyunfor 查看购买进度，空闲时检查登录、余额和今日次数"),
@@ -1739,7 +1577,7 @@ class OyunforGiftCard(_PluginBase):
         return actor is not None and (not job or self._actor(job.reply) == actor)
 
     def _issue_confirmation(self, reply: Optional[dict], amount: int, quantity: int,
-                            force_dry: bool = False, card_last4: str = "") -> str:
+                            force_dry: bool = False) -> str:
         actor = self._actor(reply)
         if actor is None:
             return ""
@@ -1748,17 +1586,13 @@ class OyunforGiftCard(_PluginBase):
         with self._confirm_lock:
             self._confirmations = {key: item for key, item in self._confirmations.items() if item[0] > now}
             self._confirmations[actor] = (now + BUY_BUTTON_TTL, token, amount, quantity,
-                                          self._pay_mode, self._dry_run, bool(force_dry), str(card_last4 or ""))
+                                                        self._pay_mode, self._dry_run, bool(force_dry))
         return token
 
-    def _consume_confirmation(self, reply: dict, token: str, action: str, amount: int, quantity: int,
-                              card_choice: str = "") -> bool:
-        """原子消费。同一条确认消息的购买、演练或不同银行卡按钮只能选其一，不依赖聊天客户端及时更新。"""
+    def _consume_confirmation(self, reply: dict, token: str, action: str, amount: int, quantity: int) -> bool:
+        """原子消费。同一条确认消息的购买和演练只能选其一，不依赖聊天客户端及时更新。"""
         actor = self._actor(reply)
         if actor is None:
-            return False
-        choice = str(card_choice or "").strip()
-        if choice and choice != "ask" and not re.fullmatch(r"\d{4}", choice):
             return False
         with self._confirm_lock:
             item = self._confirmations.get(actor)
@@ -1768,17 +1602,10 @@ class OyunforGiftCard(_PluginBase):
                     or (action == "buy" and (self._dry_run or item[6]))
                     ):
                 return False
-            expected_card = item[7] if len(item) > 7 else ""
-            if action == "buy":
-                if expected_card == "ask" and choice != "ask":
-                    return False
-                if re.fullmatch(r"\d{4}", expected_card) and choice not in (expected_card, "ask"):
-                    return False
             del self._confirmations[actor]
             return True
 
-    def send_amount_menu(self, reply: Optional[dict], edit: Optional[dict] = None, notice: str = "",
-                         card_last4: str = ""):
+    def send_amount_menu(self, reply: Optional[dict], edit: Optional[dict] = None, notice: str = ""):
         """/oyunfor 不带参数：发面额按钮（edit：直接改原消息）"""
         if self._actor(reply) is None:
             self.send(reply, "【Oyunfor】", "缺少完整会话身份，请使用同一消息渠道发送命令", force=True, save_history=False)
@@ -1788,18 +1615,12 @@ class OyunforGiftCard(_PluginBase):
                 self._confirmations.pop(self._actor(reply), None)
         plugin_id = self.__class__.__name__
         amounts = self._menu_amounts()
-        card_suffix = f":live:{card_last4}" if card_last4 else ""
-        rows = [[{"text": f"{a} TL", "callback_data": f"[PLUGIN]{plugin_id}|pick:{a}:1{card_suffix}"}
-                 for a in amounts[i:i + 4]]
+        rows = [[{"text": f"{a} TL", "callback_data": f"[PLUGIN]{plugin_id}|pick:{a}:1"} for a in amounts[i:i + 4]]
                 for i in range(0, len(amounts), 4)]
         rows.append([{"text": "❌ 不买了", "callback_data": f"[PLUGIN]{plugin_id}|nobuy"}])
         lines = [f"付款方式：{PAY_MODE_SHORT[self._pay_mode]}" + (f"；单笔上限 {self._max_total:g} TL" if self._max_total else ""),
                  "点面额后会再确认一次，确认了才开始买。",
                  f"也可以直接发：{self._cmd('')} 250（买 1 张）、{self._cmd('')} 375 2（任意 100~2000 的面额 × 2 张）"]
-        if card_last4:
-            lines.insert(1, f"💳 本次指定银行卡：{'到达支付页再选卡' if card_last4 == 'ask' else f'尾号 •••• {card_last4}'}")
-        elif self._pay_mode == "card":
-            lines.append(f"多张卡账号支持在确认页/支付页点选，或发 {self._cmd('')} 250 #后4位")
         if self._dry_run:
             lines.append("⚠️ 现在开着「演练模式」：只会走到付款前一步，不扣款")
         if notice:
@@ -1808,76 +1629,33 @@ class OyunforGiftCard(_PluginBase):
                   edit=edit)
 
     def send_buy_confirm(self, reply: Optional[dict], amount: int, quantity: int,
-                         edit: Optional[dict] = None, force_dry: bool = False, card_last4: str = ""):
-        """选了面额：再确认一次（可改数量、选银行卡、只演练）"""
+                         edit: Optional[dict] = None, force_dry: bool = False):
+        """选了面额：再确认一次（可改数量、只演练）"""
         if self._actor(reply) is None:
             self.send(reply, "【Oyunfor】", "缺少完整会话身份，请使用同一消息渠道发送命令", force=True, save_history=False)
             return
         plugin_id = self.__class__.__name__
-        card_opt = str(card_last4 or "").strip() if self._pay_mode == "card" else ""
         item = self._quick_item(amount) if self._quick_mode else None
         price = (item or {}).get("price")
         estimate = price * quantity if price else None
         self.start_warmup(reply, estimated=estimate or amount * quantity)
-        stamp = self._issue_confirmation(reply, amount, quantity, force_dry=force_dry, card_last4=card_opt)
+        stamp = self._issue_confirmation(reply, amount, quantity, force_dry=force_dry)
         go = "dry" if self._dry_run or force_dry else "buy"
-        qty_suffix = f":{card_opt}" if card_opt else ""
-        qty_row = [{"text": f"{'✓ ' if q == quantity else ''}{q} 张",
-                    "callback_data": f"[PLUGIN]{plugin_id}|pick:{amount}:{q}:{'dry' if force_dry else 'live'}{qty_suffix}"}
-                   for q in (1, 2, 3, 5)]
-        distinct_cards: List[Dict[str, str]] = []
-        if go == "dry":
-            confirm_rows = [[{
-                "text": f"🧪 演练 {amount} TL × {quantity}",
-                "callback_data": f"[PLUGIN]{plugin_id}|dry:{amount}:{quantity}:{stamp}",
-            }]]
-        elif self._pay_mode == "card" and re.fullmatch(r"\d{4}", card_opt):
-            confirm_rows = [
-                [{"text": f"✅ 用 ••{card_opt} 购买 {amount} TL × {quantity}",
-                  "callback_data": f"[PLUGIN]{plugin_id}|buy:{amount}:{quantity}:{stamp}:{card_opt}"}],
-                [{"text": "🔄 到支付页再选卡",
-                  "callback_data": f"[PLUGIN]{plugin_id}|buy:{amount}:{quantity}:{stamp}:ask"}],
-            ]
-        elif self._pay_mode == "card" and card_opt == "ask":
-            confirm_rows = [[{
-                "text": f"✅ 到支付页选卡购买 {amount} TL × {quantity}",
-                "callback_data": f"[PLUGIN]{plugin_id}|buy:{amount}:{quantity}:{stamp}:ask",
-            }]]
-        elif self._pay_mode == "card" and (distinct_cards := self._distinct_saved_cards()):
-            confirm_rows = [
-                [{"text": f"💳 用 {self._format_card_label(c, short=True)} 买",
-                  "callback_data": f"[PLUGIN]{plugin_id}|buy:{amount}:{quantity}:{stamp}:{c['last4']}"}
-                 for c in distinct_cards[i:i + 2]]
-                for i in range(0, len(distinct_cards), 2)
-            ]
-            confirm_rows.append([{
-                "text": "🔄 到支付页再选卡",
-                "callback_data": f"[PLUGIN]{plugin_id}|buy:{amount}:{quantity}:{stamp}:ask",
-            }])
-        else:
-            confirm_rows = [[{
-                "text": f"✅ 购买 {amount} TL × {quantity}",
-                "callback_data": f"[PLUGIN]{plugin_id}|buy:{amount}:{quantity}:{stamp}",
-            }]]
-        footer: List[Dict[str, str]] = [
-            {"text": "↩️ 换面额", "callback_data": f"[PLUGIN]{plugin_id}|menu"},
-            {"text": "❌ 不买了", "callback_data": f"[PLUGIN]{plugin_id}|nobuy"},
+        rows = [
+            [{"text": f"{'✓ ' if q == quantity else ''}{q} 张", "callback_data": f"[PLUGIN]{plugin_id}|pick:{amount}:{q}:{'dry' if force_dry else 'live'}"}
+             for q in (1, 2, 3, 5)],
+            [{"text": f"✅ 购买 {amount} TL × {quantity}" if go == "buy" else f"🧪 演练 {amount} TL × {quantity}",
+              "callback_data": f"[PLUGIN]{plugin_id}|{go}:{amount}:{quantity}:{stamp}"}],
+            [{"text": "🧪 只演练", "callback_data": f"[PLUGIN]{plugin_id}|dry:{amount}:{quantity}:{stamp}"},
+             {"text": "↩️ 换面额", "callback_data": f"[PLUGIN]{plugin_id}|menu"},
+             {"text": "❌ 不买了", "callback_data": f"[PLUGIN]{plugin_id}|nobuy"}],
         ]
-        if go != "dry":
-            footer.insert(0, {"text": "🧪 只演练", "callback_data": f"[PLUGIN]{plugin_id}|dry:{amount}:{quantity}:{stamp}"})
-        rows = [qty_row, *confirm_rows, footer]
-        if self._pay_mode == "card" and re.fullmatch(r"\d{4}", card_opt):
-            pay_line = f"付款方式：银行卡（本次指定 •••• {card_opt}；余额优先，不足时补差额）"
-        elif self._pay_mode == "card" and card_opt == "ask":
-            pay_line = "付款方式：银行卡（到达支付页后再选卡；余额优先，不足时补差额）"
-        elif distinct_cards:
-            pay_line = "付款方式：银行卡（余额优先，不足时按所点银行卡补差额）"
-        else:
-            pay_line = f"付款方式：{PAY_MODE_SHORT[self._pay_mode]}" + ("（余额优先，不足时补差额）" if self._pay_mode != "balance" else "")
+        if go == "dry":
+            rows[2].pop(0)
         lines = [f"🎁 {amount} TL App Store 卡 × {quantity}（面额合计 {amount * quantity} TL）",
                  (f"参考总价 {estimate:.2f} TL（上次商品信息），应付以购物车为准" if estimate
                   else "实际售价可能与面额不同，应付以购物车为准"),
-                 pay_line,
+                 f"付款方式：{PAY_MODE_SHORT[self._pay_mode]}" + ("（余额优先，不足时补差额）" if self._pay_mode != "balance" else ""),
                  f"按钮 {BUY_BUTTON_TTL // 60} 分钟内有效，仅能确认一次。"]
         if self._max_total and (estimate or amount * quantity) > self._max_total + 0.001:
             lines.append(f"⚠️ 预计超过单笔上限 {self._max_total:g} TL，请核对数量")
@@ -1906,25 +1684,24 @@ class OyunforGiftCard(_PluginBase):
             again = [[{"text": "🔄 重新选面额", "callback_data": f"[PLUGIN]{plugin_id}|menu"}]]
             self.send(reply, "【Oyunfor】", "好的，不买了", buttons=again, force=True, save_history=False, edit=edit)
             return True
-        match = re.fullmatch(r"(pick|buy|dry):(\d{2,5}):(\d{1,2})(?::([0-9a-f]+|dry|live))?(?::(\d{4}|ask))?", text)
+        match = re.fullmatch(r"(pick|buy|dry):(\d{2,5}):(\d{1,2})(?::([0-9a-f]+|dry|live))?", text)
         if not match:
             return False
-        action, amount, quantity = match.group(1), int(match.group(2)), int(match.group(3))
-        stamp, card_opt = match.group(4), match.group(5) or ""
+        action, amount, quantity, stamp = match.group(1), int(match.group(2)), int(match.group(3)), match.group(4)
         if not 1 <= quantity <= 10 or not 100 <= amount <= 2000:
             self.send(reply, "【Oyunfor】", "面额应在 100~2000 TL，数量 1~10", force=True)
             return True
         if action == "pick":
-            self.send_buy_confirm(reply, amount, quantity, edit=edit, force_dry=stamp == "dry", card_last4=card_opt)
+            self.send_buy_confirm(reply, amount, quantity, edit=edit, force_dry=stamp == "dry")
             return True
-        if not self._consume_confirmation(reply, stamp, action, amount, quantity, card_opt):
+        if not self._consume_confirmation(reply, stamp, action, amount, quantity):
             # 迟到的回调不能覆盖正在进行中的取消按钮，也不能使更新的确认失效。
             self.send_amount_menu(reply, notice="⌛ 这次确认已过期、已使用或已取消，未重复下单")
             return True
         # 「开始购买」也改在这条消息上（带一个取消按钮）
         start_reply = dict(reply, edit=edit) if edit else reply
         ok, message = self.start_purchase(amount=amount, quantity=quantity, reply=start_reply, trigger="按钮",
-                                          force_dry=action == "dry", card_last4=card_opt if action == "buy" else "")
+                                          force_dry=action == "dry")
         if not ok:
             again = [[{"text": "🔄 重新选面额", "callback_data": f"[PLUGIN]{plugin_id}|menu"}]]
             self.send(reply, "【Oyunfor】", message, buttons=again, force=True, edit=edit)
@@ -1948,38 +1725,28 @@ class OyunforGiftCard(_PluginBase):
             self.send(reply, "【Oyunfor】", "请在发起任务的会话中操作", force=True, save_history=False)
             return
         if name == "buy":
-            cleaned_args, card_last4, card_err = self._extract_card_arg(arg_str)
-            if card_err:
-                self.send(reply, "【Oyunfor】",
-                          f"{card_err}\n用法：{self._cmd('')} [面额] [数量] [#卡尾号] [dry]，如 {self._cmd('')} 250 #1234",
-                          force=True, save_history=False)
+            if not arg_str:
+                # 不带参数：发面额按钮，选好、确认后再买
+                self.send_amount_menu(reply)
                 return
-            if not cleaned_args:
-                # 不带面额参数：发面额按钮，选好、确认后再买
-                self.send_amount_menu(reply, card_last4=card_last4)
-                return
-            amount, url, quantity, force_dry, error = self.parse_buy_args(cleaned_args)
+            amount, url, quantity, force_dry, error = self.parse_buy_args(arg_str)
             if error:
-                self.send(reply, "【Oyunfor】",
-                          f"{error}\n用法：{self._cmd('')} [面额] [数量] [#卡尾号] [dry]，如 {self._cmd('')} 250 1 #1234；只发 {self._cmd('')} 会弹出面额按钮",
-                          force=True)
+                self.send(reply, "【Oyunfor】", f"{error}\n用法：{self._cmd('')} [面额] [数量] [dry]，如 {self._cmd('')} 250 1；只发 {self._cmd('')} 会弹出面额按钮", force=True)
                 return
             if amount is not None and not url:
                 # 命令带面额也必须经过带身份绑定的二次确认按钮。
-                self.send_buy_confirm(reply, amount, quantity, force_dry=force_dry, card_last4=card_last4)
+                self.send_buy_confirm(reply, amount, quantity, force_dry=force_dry)
                 return
             if url and not self._dry_run:
                 self.send(reply, "【Oyunfor】", "真实模式不接受命令直接下单外部商品链接，请从插件设置或面额按钮发起并手工确认", force=True)
                 return
             ok, message = self.start_purchase(amount=amount, product_url=url, quantity=quantity, reply=reply,
-                                              trigger="命令", force_dry=force_dry, card_last4=card_last4)
+                                              trigger="命令", force_dry=force_dry)
             if not ok:
                 self.send(reply, "【Oyunfor】", message, force=True)
         elif name == "code":
-            job_before = self._job
-            title = "【Oyunfor 选择银行卡】" if job_before and job_before.waiting == "card_select" else "【Oyunfor 验证】"
             ok, message = self.submit_code(arg_str)
-            self.send(reply, title, message, force=True, save_history=False)
+            self.send(reply, "【Oyunfor 验证】", message, force=True, save_history=False)
         elif name == "paid":
             ok, message = self.submit_code("ok")
             self.send(reply, "【Oyunfor】", message, force=True)
@@ -2002,8 +1769,7 @@ class OyunforGiftCard(_PluginBase):
         if self._actor(reply) is None:
             self.send(reply, "【Oyunfor】", "缺少完整会话身份，请使用同一消息渠道发送命令", force=True, save_history=False)
             return
-        if (text in ("approved", "paid", "resend", "cancel")
-                or text.startswith(("plugin_input", "card:"))) and not self._can_control(reply):
+        if (text in ("approved", "paid", "resend", "cancel") or text.startswith("plugin_input")) and not self._can_control(reply):
             self.send(reply, "【Oyunfor】", "请在发起任务的会话中操作", force=True, save_history=False)
             return
         if text.startswith("plugin_input|"):
@@ -2015,28 +1781,6 @@ class OyunforGiftCard(_PluginBase):
             self.send(reply, "【Oyunfor】", message, force=True, save_history=False)
             return
         if text.startswith("plugin_input_expired|"):
-            return
-        card_match = re.fullmatch(r"card:(\d{1,2}):(\d{4})", text)
-        if card_match:
-            job = self._job
-            idx, last4 = int(card_match.group(1)), card_match.group(2)
-            choices = list(getattr(job, "card_choices", ()) or ()) if job else []
-            if not job or job.waiting != "card_select":
-                self.send(reply, "【Oyunfor 选择银行卡】", "当前没有在等待选择银行卡", force=True, save_history=False)
-                return
-            if not (0 <= idx < len(choices) and str(choices[idx].get("last4") or "") == last4):
-                self.send(reply, "【Oyunfor 选择银行卡】", "卡片选项已失效，请按最新消息选择或取消购买",
-                          force=True, save_history=False)
-                return
-            job.inbox.put(f"card:{idx}:{last4}")
-            label = self._format_card_label(choices[idx])
-            edit = {"message_id": data.get("original_message_id"), "chat_id": data.get("original_chat_id"),
-                    "source": data.get("source")}
-            can_edit = bool(edit["message_id"] and edit["chat_id"])
-            cancel_btn = [[{"text": "❌ 取消购买", "callback_data": f"[PLUGIN]{self.__class__.__name__}|cancel"}]]
-            self.send(reply, "【Oyunfor 选择银行卡】", f"已选择 {label}，正在继续付款……",
-                      buttons=cancel_btn if can_edit else None, force=True, save_history=False,
-                      edit=edit if can_edit else None)
             return
         if text in ("approved", "paid"):
             ok, message = self.submit_code("ok")
@@ -2060,7 +1804,7 @@ class OyunforGiftCard(_PluginBase):
     def handle_user_message(self, event: Event = None):
         """
         兜底：MoviePilot 旧版没有「插件接管下一条消息」时，普通消息会走 UserMessage 事件。
-        只在正在等验证码（或等选卡）、而且是发起任务的那个人发来匹配内容时才处理。
+        只在正在等验证码、而且是发起任务的那个人发来像验证码的内容时才处理。
         """
         if not event or self._input_manager():
             return
@@ -2073,10 +1817,6 @@ class OyunforGiftCard(_PluginBase):
         if self._actor(incoming) is None or self._actor(reply) is None or self._actor(incoming) != self._actor(reply):
             return
         text = str(data.get("text") or "").strip()
-        if job.waiting == "card_select":
-            if self._resolve_card_choice(job, text)[0] is not None or text in ("取消", "退出"):
-                self.handle_text_code(reply, text)
-            return
         if self._extract_verification_code(text) or text in ("取消", "退出"):
             self.handle_text_code(reply, text)
 
