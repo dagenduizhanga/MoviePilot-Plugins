@@ -10,6 +10,7 @@
 
 本模块不依赖 MoviePilot，便于单独测试。
 """
+import inspect
 import math
 import re
 import time
@@ -730,8 +731,13 @@ class _Run:
         shop.tick_agreements()
         pay_frame, pay_button = None, None
         if request.pay_mode == "card":
-            last4 = request.card.saved_last4
-            if not shop.card_form_visible() and not shop.saved_card_option(last4)[1]:
+            list_cards = getattr(shop, "list_saved_cards", None)
+            gateway_ready = lambda: (
+                shop.card_form_visible()
+                or (bool(list_cards()) if callable(list_cards) else False)
+                or bool(shop.saved_card_option("")[1])
+            )
+            if not gateway_ready():
                 frame, button = (shop.page.main_frame, option_button) if option_button else shop.find_pay_button()
                 if not button:
                     shop.snap("no-pay-button")
@@ -742,19 +748,28 @@ class _Run:
                 # PayTR 在新标签页打开（wait_gateway 会切过去并轮询），不在这里干等「网络空闲」
                 shop.settle(5, idle_max=0.5)
                 # PayTR 在新标签页打开，自己还要几秒才画出已保存的卡；有时先要验证手机号。这一步还没付款
-                if not shop.wait_gateway(self.interaction,
-                                         lambda: shop.card_form_visible() or bool(shop.saved_card_option(last4)[1]),
-                                         GATEWAY_WAIT, request.verify_timeout):
+                if not shop.wait_gateway(self.interaction, gateway_ready, GATEWAY_WAIT, request.verify_timeout):
                     self.note(f"等了 {GATEWAY_WAIT:.0f} 秒，支付页上还没有出现银行卡表单或已保存的卡")
                 self.interaction.interaction_done()
                 shop.tick_agreements()
             shop.snap("gateway")
-            if not shop.card_form_visible() and not shop.saved_card_option(last4)[1]:
+            saved_cards = list(list_cards()) if callable(list_cards) else []
+            if saved_cards:
+                saved_cards_fn = getattr(self.interaction, "saved_cards_seen", None)
+                if callable(saved_cards_fn):
+                    saved_cards_fn(saved_cards)
+            if not shop.card_form_visible() and not saved_cards and not shop.saved_card_option("")[1]:
                 raise FlowError("failed", "支付页上没有找到银行卡表单或已保存的卡")
             if request.dry_run:
-                raise FlowError("dry_run", f"演练模式：已到达银行卡页面（要付 {amount:.2f} TL），未填写卡信息、未付款")
+                hint = f"，检测到 {len(saved_cards)} 张已保存银行卡" if saved_cards else ""
+                raise FlowError("dry_run", f"演练模式：已到达银行卡页面（要付 {amount:.2f} TL{hint}），未填写卡信息、未付款")
             self.check_cancelled()
-            how = shop.fill_card(request.card)
+            fill_params = inspect.signature(shop.fill_card).parameters
+            if "interaction" in fill_params:
+                how = shop.fill_card(request.card, cards=saved_cards, interaction=self.interaction,
+                                     verify_timeout=request.verify_timeout)
+            else:
+                how = shop.fill_card(request.card)
             self.note("使用已保存的卡" if how == "saved" else "卡信息已填写")
             shop.tick_agreements()
             pay_frame, pay_button = shop.find_pay_button(prefer=shop.card_frame)
