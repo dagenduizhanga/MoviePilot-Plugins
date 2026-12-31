@@ -58,9 +58,9 @@ TEXT_PATTERNS: Dict[str, List[str]] = {
     "login_submit": [r"^giris yap$", r"^giris$", r"^oturum ac$", r"^login$", r"^sign in$", r"^devam$"],
     "otp_submit": [r"^(gonder|onayla|dogrula|devam|devam et|tamam|ileri|submit|confirm|continue|verify|ok|next)\b"],
     "otp_request": [r"^(sms|kod|sifre|dogrulama kodu) ?(gonder|iste|al)\b", r"^(send|get|request) (sms|code|otp|passcode)\b",
-                    r"^(kodu? |sms(i)? |dogrulama kodunu? )?(tekrar|yeniden) gonder\b", r"^dogrulama kodu gonder\b",
-                    r"^(re-?send|send again)\b", r"^kod gonder\b",
+                    r"^dogrulama kodu gonder\b", r"^kod gonder\b",
                     r"^(kodu|sifreyi) gonder\b"],
+    "otp_resend": [r"^(kodu? |sms(i)? |dogrulama kodunu? )?(tekrar|yeniden) gonder\b", r"^(re-?send|send again)\b"],
 }
 # 这些文字说明元素不是「付款方式选项」，而是充值/保存卡之类的入口
 PAYMENT_EXCLUDE = [r"yukle", r"top ?up", r"\bload\b", r"kaydet", r"\bsave\b", r"ekle$", r"talep", r"cek(im)?\b"]
@@ -427,7 +427,7 @@ JS_VERIFY_STATE = "([otpSel, loose]) => {" + _JS_FOLD + r"""
     // 验证提示那句话（发给用户看）：第一个验证关键词前后的一段
     const hit = text.match(verifyRe);
     const focus = hit ? original.slice(Math.max(0, hit.index - 100), hit.index + 160) : '';
-    const appText = /(approve|authoris|authoriz|push notification|notification|digital token|digibank|banking app|mobile app|in-app|\bin (the|your) [a-z0-9 ]{0,20}\bapp\b|confirm (the |this |your )?(payment|purchase|transaction)|waiting for (your )?(confirmation|approval)|\bokx\b|revolut|\bwise\b|uygulama(niz|si)?(dan| uzerinden| ile)|mobil uygulama|onaylayin|onay bekleniyor|check your (phone|device|app)|open your)/.test(text);
+    const appText = /(approve|authoris|authoriz|push notification|notification|digital token|digibank|banking app|mobile app|in-app|\bin (the |your )?[a-z0-9 ]{0,20}\bapp\b|confirm (the |this |your )?(payment|purchase|transaction)|waiting for (your )?(confirmation|approval)|\bokx\b|revolut|\bwise\b|uygulama(niz|si)?(dan| uzerinden| ile)|mobil uygulama|onaylayin|onay bekleniyor|check your (phone|device|app)|open (your|the ([a-z0-9]+ )?app))/.test(text);
     const errorText = /(hatali|yanlis|incorrect|invalid|wrong|gecersiz|tekrar deneyin|try again|did not match|eslesmedi)/.test(text);
     // 一定不是验证码框的（卡信息、优惠券、搜索、数量等）
     const cardRe = /(card|kart|cc[-_]|owner|holder|isim|ad ?soyad|cvv|cvc|cvc2|expir|son kullanma|month|year|sahibi|\bpan\b|kupon|coupon|indirim|promo|referans|reference|search|arama|posta ?kodu|postal|zip|adet|quantity|qty)/;
@@ -2223,6 +2223,7 @@ class OyunforShop:
         no_input_hint = 0.0
         pending_code = ""
         requested_code = False
+        want_resend = False
         deadline = time.time() + settle_timeout
         while True:
             now = time.time()
@@ -2238,6 +2239,7 @@ class OyunforShop:
                 self.snap("cancelled")
                 return OUT_CANCELLED, "已按你的指令取消", verification
             if command == "resend":
+                want_resend = True
                 requested_code = False
             elif command and command != "ok":
                 # 验证码可能比验证页先到：先存着，等出现输入框再填
@@ -2257,8 +2259,17 @@ class OyunforShop:
             if verify:
                 vframe, vstate = verify
                 kind = "app" if (vstate.get("appText") and not vstate.get("otp")) else "otp"
-                if not vstate.get("otp") and not requested_code:
-                    # 有的银行要先点「发送验证码」，输入框才出现
+                if want_resend:
+                    want_resend = False
+                    resend_btn = (self.find("otp_resend", frame=vframe, maxLen=40, selector=BUTTON_SELECTOR)
+                                  or self.find("otp_request", frame=vframe, maxLen=40, selector=BUTTON_SELECTOR))
+                    if resend_btn and self.click(resend_btn, frame=vframe, what=f"重新发送验证码（{resend_btn.get('text')}）"):
+                        requested_code = True
+                        interaction.verification_feedback("已点击重新发送验证码，请查收新的验证码")
+                    else:
+                        interaction.verification_feedback("当前页面未找到重发按钮，请稍后再试")
+                elif kind != "app" and not vstate.get("otp") and not requested_code:
+                    # 有的银行要先点「发送验证码」，输入框才出现；App 确认页和重发按钮绝不自动点击
                     request_btn = self.find("otp_request", frame=vframe, maxLen=30, selector=BUTTON_SELECTOR)
                     if request_btn:
                         requested_code = True
@@ -2270,10 +2281,10 @@ class OyunforShop:
                 if should_notify:
                     verify_notified_kind = kind
                     verification = kind
-                    shot = self.snap(f"verify-{kind}")
                     self.note(f"需要验证（{kind}）")
                     snippet = mask_card_text(vstate.get("focus") or vstate.get("snippet", ""))
-                    interaction.verification_needed(kind, snippet, attempts, shot)
+                    interaction.verification_needed(kind, snippet, attempts, None)
+                    self.snap(f"verify-{kind}")
                 if pending_code:
                     if vstate.get("otp"):
                         attempts += 1
@@ -2366,6 +2377,7 @@ class OyunforShop:
         seen_at = None
         notified = False
         requested = False
+        want_resend = False
         pending = ""
         last_submit = 0.0
         last_feedback = 0.0
@@ -2390,6 +2402,7 @@ class OyunforShop:
                 self.snap("cancelled")
                 raise FlowError("cancelled", "已按你的指令取消（还没有付款）")
             if command == "resend":
+                want_resend = True
                 requested = False
             elif command and command != "ok":
                 pending = command
@@ -2399,7 +2412,17 @@ class OyunforShop:
             else:
                 vframe, vstate = verify
                 seen_at = seen_at or now
-                if not requested:
+                if want_resend:
+                    want_resend = False
+                    button = (self.find("otp_resend", frame=vframe, maxLen=40, selector=BUTTON_SELECTOR)
+                              or self.find("otp_request", frame=vframe, maxLen=40, selector=BUTTON_SELECTOR))
+                    if button and self.click(button, frame=vframe, what=f"重新发送验证码（{button.get('text')}）"):
+                        requested = True
+                        interaction.verification_feedback("已点击重新发送验证码，请查收新的验证码")
+                        self.settle(5)
+                        continue
+                    interaction.verification_feedback("当前页面未找到重发按钮，请稍后再试")
+                elif not requested:
                     button = self.find("otp_request", frame=vframe, maxLen=40, selector=BUTTON_SELECTOR)
                     if button:
                         requested = True
@@ -2409,10 +2432,10 @@ class OyunforShop:
                 if not notified and (vstate.get("otp") or requested or now - seen_at >= GATEWAY_VERIFY_GRACE):
                     notified = True
                     deadline = max(deadline, now + verify_timeout)
-                    shot = self.snap("verify-gateway")
                     snippet = mask_card_text(vstate.get("focus") or vstate.get("snippet", ""))
                     self.note(f"支付页要求先验证（还没有付款）：{snippet[:160]}")
-                    interaction.verification_needed("gateway", snippet, 0, shot)
+                    interaction.verification_needed("gateway", snippet, 0, None)
+                    self.snap("verify-gateway")
                 if pending and vstate.get("otp"):
                     self._submit_otp(vframe, vstate["otp"], pending)
                     pending = ""
